@@ -69,6 +69,10 @@ jobs:
                   # filters, and the supplicant build only needs the locked tree.
                   subprocess.run(['git', 'clone', '--depth', '1', '--branch', source['ref'],
                                   '--no-checkout', source['url'], str(directory)], check=True)
+              # The locked commit is not always the branch tip; a depth-1 clone of the
+              # branch has the commit object but not its tree. Fetch the exact commit
+              # before checkout so the locked tree exists.
+              subprocess.run(['git', '-C', str(directory), 'fetch', '--depth', '1', 'origin', source['commit']], check=True)
               subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'init', '--no-cone'], check=True)
               subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', source['commit']], check=True)
               subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
