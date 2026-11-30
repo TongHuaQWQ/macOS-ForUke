@@ -1,0 +1,100 @@
+name: build-wifi-full
+
+# Builds the full macOS 27.3 kernel with the official uke Wi-Fi driver/glue and
+# the local Wi-Fi kernel mounts committed as patches. The archive and kernel are
+# consumed by the local payload assembly; this is the macOS/Xcode validation
+# path, not the modified Linux toolchain.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'wifi-full-ci*'
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: macos-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: macOS-ForUke
+
+      - name: Check out the core
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+
+      - name: Check out the official uke device
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/UniXNU-uke
+          ref: 55909f42b5e473628245b0eafb00d853555f4bb2
+          path: uke
+
+      - name: Check out the official Wi-Fi driver
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/Ath12kWifi
+          ref: 384c899ce44b7cf204321810c96daf0e8788d85f
+          path: Ath12kWifi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install the host tools
+        run: |
+          brew install cmake ninja unifdef llvm mtools dtc
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+
+      - name: Overlay the official Wi-Fi driver source
+        working-directory: macOS-ForUke
+        run: |
+          set -eux
+          mkdir -p drivers/Ath12kWifi/src drivers/Ath12kWifi/include \
+                   drivers/Ath12kWifi/userspace drivers/Ath12kWifi/tools
+          cp -a ../Ath12kWifi/src/. drivers/Ath12kWifi/src/
+          cp -a ../Ath12kWifi/include/. drivers/Ath12kWifi/include/
+          cp -a ../Ath12kWifi/userspace/. drivers/Ath12kWifi/userspace/
+          cp -a ../Ath12kWifi/tools/. drivers/Ath12kWifi/tools/
+
+      - name: Prepare the UniXNU tree
+        working-directory: UniXNU
+        run: |
+          ./unixnu tree -D ../macOS-ForUke
+          ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread \
+                          corecrypto-2023 IOStorageFamily -D ../macOS-ForUke
+          ./unixnu ipsw fetch -D ../macOS-ForUke
+
+      - name: Build the full kernel
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig uke-macos_defconfig -D ../macOS-ForUke
+          ./unixnu build kernel -D ../macOS-ForUke
+
+      - name: Record the result
+        if: always()
+        working-directory: UniXNU
+        run: |
+          mkdir -p ../artifacts
+          cp out/uke/kernel/kernel.macho ../artifacts/ 2>/dev/null || true
+          cp out/uke/kernel/kernel.json ../artifacts/ 2>/dev/null || true
+          shasum -a 256 out/uke/kernel/kernel.macho | tee ../artifacts/kernel.macho.sha256 2>/dev/null || true
+          cp -r out/uke/logs ../artifacts/logs 2>/dev/null || true
+          ls -l ../artifacts
+
+      - name: Upload the kernel and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wifi-full-kernel
+          path: artifacts
+          if-no-files-found: warn

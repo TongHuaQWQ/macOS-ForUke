@@ -1,0 +1,50 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8859,15 +8859,23 @@
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
+-	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
++	/* wifi-only=1 keeps the GPU overlays off: the addon then carries only the
++	 * signed supplicant and the selected OS launchd cache, so a GPU runtime
++	 * mismatch cannot take the desktop down while the Wi-Fi path is tested. */
++	uint32_t wifiOnly = 0;
++	PE_parse_boot_argn("wifi-only", &wifiOnly, sizeof wifiOnly);
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
++	if (!wifiOnly) {
++	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+ 	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA10.bundle",
+ 	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
+ 	    &native_gpu_addon_status);
++	}
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	if (!wifiOnly) {
+ 	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
+ 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
+ 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
+@@ -8878,6 +8886,22 @@
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	}
++	/* Wi-Fi: the signed macos27 supplicant lives in the Data addon; /usr/libexec is
++	 * union-mounted so xpcproxy can launch it from a system path. The selected OS
++	 * launchd cache is the same owner overlay: the shipped cache plus the Wi-Fi job. */
++	static const char wifi_bin_source[] = "/private/var/ngpu/wifi-bin";
++	static const char wifi_bin_point[] = "/usr/libexec";
++	static volatile int wifi_bin_stage, wifi_bin_status;
++	native_gpu_addon_mount(p, scratch, 0xa00, wifi_bin_source, sizeof(wifi_bin_source), wifi_bin_point, sizeof(wifi_bin_point),
++	    "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
++	printf("UKE WIFI BIN: stage=%d status=%d\n", wifi_bin_stage, wifi_bin_status);
++	static const char xpc_source[] = "/private/var/ngpu/xpc";
++	static const char xpc_point[] = "/System/Library/xpc";
++	static volatile int xpc_stage, xpc_status;
++	native_gpu_addon_mount(p, scratch, 0xe00, xpc_source, sizeof(xpc_source), xpc_point, sizeof(xpc_point),
++	    "/System/Library/xpc/foreground_user_endpoints.plist", "/System/Library/xpc/launchd.plist", &xpc_stage, &xpc_status);
++	printf("UKE WIFI XPC: stage=%d status=%d\n", xpc_stage, xpc_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
