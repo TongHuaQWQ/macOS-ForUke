@@ -1,0 +1,59 @@
+{
+  "built": true,
+  "target": "macos27",
+  "driver_commit": "384c899ce44b7cf204321810c96daf0e8788d85f",
+  "cdhash": "54313832c5dec7ecd33c58adaa7bfc96968abaae",
+  "bytes": 792960,
+  "sha256": "25bb6aa37d497f8c3bae2d88454800b406d3167d1b7a7418193724e4b864166e",
+  "identifier": "org.unixnu.wifi.supplicant",
+  "supplicant": {
+    "target": "macos",
+    "built": true,
+    "hardware_verified": false,
+    "authentication_algorithms_modified": false,
+    "native_adapter": {
+      "archive_sha256": "08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6",
+      "changes": {
+        "src/drivers/drivers.mak": {
+          "original_sha256": "a62bc56d6dee9ec8719c8b37854b02ffe5fd30fa8ef7fcf71a2f6958d15373fb",
+          "staged_sha256": "573462d80c5c4c96a63995f4ec03e05ee4933c718a613b681fcb0836f040559a"
+        },
+        "src/drivers/drivers.c": {
+          "original_sha256": "557ed7944f1294f0248b32e87c9d95eadc7485d330c7696617bd4358571abb9a",
+          "staged_sha256": "f6f905a3ef038c0cc67c8d7ed9913b6ac9ef183ff81eac79140cf3c1501fdf06"
+        },
+        "wpa_supplicant/wpa_supplicant.c": {
+          "original_sha256": "38711194c4e60c05244e863cecff6acd13351a871eac46411662ef3291025364",
+          "staged_sha256": "ed3488161583f2798d38fb2fb5b64822bf57b94180a2449a4bf2bfc99cbd29d1"
+        }
+      },
+      "authentication_algorithms_modified": false
+    },
+    "binary_sha256": "708ed250d0ccd68569aa52cab349c1fa091d4c1ca413b87709950bca3d3e74f4",
+    "adapter_sha256": {
+      "userspace/driver_sheng.c": "f9d9e52dceefe2889f69d9a4a1e8f69cc0c2cac74d03a2c3349352301ce64e3e",
+      "userspace/l2_packet_sheng.c": "f233302ed2f7288c210607974b4cf5eb2983d17c4b0347c4a6d32e675c292b18",
+      "userspace/linux/types.h": "7613d230b413e267b8b225a17e603bd74bb9675f64508020f41c9b8d0beef95b",
+      "userspace/nw_control_client.c": "9443823ce06bed2155e34c314da7ac95fe90a574dabe136b6f758c98dbe6a7ab",
+      "userspace/nw_control_client.h": "c6625abe9dcd4353b679dfe794a3eeb57836b30b67a1901b90be923465e0e54e",
+      "userspace/nw_darwin_control.h": "4511a5254617ca0898c9dc47827b07a12c8c2332e3f5b77adb2e62a35ae9e084",
+      "userspace/nw_supplicant_frontend.c": "a63b31d65c2c92a24c4ffe0355f1aa50ebb478c7ffbc6a7477eb1b7cb1ac8c26",
+      "userspace/nw_supplicant_frontend.h": "ec1935eddefcfe06a6addf9fdc701d41fb44c1457eaf11ba957b6f8e3c69706c",
+      "userspace/nw_wireless_event.c": "edcfbca111d2dacc136d075a51e2a96930deeeeb36c2ea80e9e4bb9fccdd15bf",
+      "userspace/supplicant.config": "eeeda650b01ad4bd22e8b75a8ab7de37f9dd2b7ae3e17856cfee80c55f0f2e17",
+      "include/nw_control.h": "c895836cd8792a6844227da30c9eb91e598dd2fe8b865e53c69b9740bb68dab1",
+      "src/nw_control_wire.c": "5296e45b05703da453f41972a21db917b894adf6d133ee85fc676047e0a6f792"
+    },
+    "command": [
+      "make",
+      "-j4",
+      "wpa_supplicant",
+      "V=1",
+      "CC=/usr/bin/clang",
+      "BUILDDIR=/Users/runner/work/macOS-ForUke/macOS-ForUke/Ath12kWifi/out/wpa-macos",
+      "EXTRA_CFLAGS=-O2 -g -Wall -MMD -Werror=implicit-function-declaration -I/Users/runner/work/macOS-ForUke/macOS-ForUke/Ath12kWifi/include -I/Users/runner/work/macOS-ForUke/macOS-ForUke/Ath12kWifi/userspace -I/Users/runner/work/macOS-ForUke/macOS-ForUke/Ath12kWifi/out/wpa-src/wpa_supplicant -target arm64e-apple-macos27.0 -isysroot /Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+      "LDFLAGS=-target arm64e-apple-macos27.0 -isysroot /Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk"
+    ],
+    "prepare_script_sha256": "5f1866c09d5c747983dc55e6b3af9f4fa03ca4326c4acf7a188f1f737d3d7d70"
+  }
+}
