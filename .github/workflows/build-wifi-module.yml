@@ -84,14 +84,14 @@ jobs:
                           corecrypto-2023 IOStorageFamily -D ../macOS-ForUke
           ./unixnu ipsw fetch -D ../macOS-ForUke
 
-      - name: Build the Wi-Fi driver archive
+      - name: Build the Wi-Fi driver objects
         working-directory: UniXNU
         run: |
           set -eux
           tree=$(find out/uke -maxdepth 4 -type d -name tree | head -1)
           test -n "$tree"
-          ( cd "$tree" && python3 scripts/build-arm-driver.py Ath12kWifi )
-          find . -iname '*Ath12kWifi*' -o -name 'libAth12kWifi.a' | head -40
+          ( cd "$tree" && python3 scripts/build-ath11k-wifi.py "$tree/drivers/Ath12kWifi" "$tree/build/ath11k-wifi-cli" )
+          find "$tree/build/ath11k-wifi-cli" -type f | head -60
 
       - name: Upload the Wi-Fi archive and logs
         if: always()
@@ -99,7 +99,7 @@ jobs:
         with:
           name: wifi-module
           path: |
+            UniXNU/out/uke/**/build/ath11k-wifi-cli
             UniXNU/out/uke/**/build/**/Ath12kWifi*
-            UniXNU/out/uke/**/build/**/*Ath12kWifi*
             UniXNU/out/uke/logs
           if-no-files-found: warn
