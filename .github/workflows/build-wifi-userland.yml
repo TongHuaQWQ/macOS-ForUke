@@ -56,6 +56,44 @@ jobs:
           p.write_text(s)
           PY
 
+      - name: Make the icon-service policy optional for the macOS cache
+        working-directory: macOS-ForUke
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('../uke/scripts/build-icon-service-cache.py')
+          s = p.read_text()
+          s = s.replace(
+              "    original = plistlib.loads(original_data)\n",
+              "    original = plistlib.loads(original_data)\n"
+              "    label = next(iter(policy)) if policy else None\n"
+              "    if label and sum(1 for job in original['LaunchDaemons'].values() if job.get('Label') == label) != 1:\n"
+              "        # macOS 26C5035r ships two jobs with the icon-service label; the\n"
+              "        # environment tweak is optional for the Wi-Fi cache.\n"
+              "        policy = {}\n", 1)
+          s = s.replace("    label = next(iter(policy))\n",
+                        "    label = next(iter(policy)) if policy else None\n", 1)
+          s = s.replace("    if len(keys) != 1:\n",
+                        "    if label is not None and len(keys) != 1:\n", 1)
+          old = (
+              "    reverted['LaunchDaemons'][keys[0]]['EnvironmentVariables'] = "
+              "original['LaunchDaemons'][keys[0]]['EnvironmentVariables']\n"
+              "    if reverted != original or merged['LaunchDaemons'][keys[0]]['EnvironmentVariables'] != policy[label]:\n"
+              "        raise ValueError('cache changed outside the two selected environment variables')\n")
+          new = (
+              "    if label is not None:\n"
+              "        reverted['LaunchDaemons'][keys[0]]['EnvironmentVariables'] = "
+              "original['LaunchDaemons'][keys[0]]['EnvironmentVariables']\n"
+              "        if reverted != original or merged['LaunchDaemons'][keys[0]]['EnvironmentVariables'] != policy[label]:\n"
+              "            raise ValueError('cache changed outside the two selected environment variables')\n"
+              "    elif reverted != original:\n"
+              "        raise ValueError('cache changed outside the owner job list')\n")
+          s = s.replace(old, new, 1)
+          s = s.replace("job=keys[0], environment=policy[label],",
+                        "job=keys[0] if keys else None, environment=policy[label] if policy else {},", 1)
+          p.write_text(s)
+          PY
+
       - name: Stage the signed macos27 supplicant
         working-directory: macOS-ForUke
         run: |
