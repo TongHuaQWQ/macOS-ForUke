@@ -83,6 +83,12 @@ jobs:
                           corecrypto-2023 IOStorageFamily -D ../macOS-ForUke
           ./unixnu ipsw fetch -D ../macOS-ForUke
 
+      - name: Bootstrap the kernel compile records
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig bootstrap_defconfig -D ../macOS-ForUke
+          ./unixnu build kernel -D ../macOS-ForUke || true
+
       - name: Build the full kernel
         working-directory: UniXNU
         run: |
