@@ -77,9 +77,9 @@ jobs:
           find drivers/Ath12kWifi -maxdepth 2 -type f | head -40
 
       - name: Build the Wi-Fi driver objects
-        working-directory: macOS-ForUke
         run: |
           set -eux
+          cd "$GITHUB_WORKSPACE/macOS-ForUke"
           python3 scripts/build-ath11k-wifi.py drivers/Ath12kWifi build/ath11k-wifi-cli
           find build/ath11k-wifi-cli -type f | head -60
 
