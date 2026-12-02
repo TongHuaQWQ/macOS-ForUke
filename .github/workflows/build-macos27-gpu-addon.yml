@@ -19,7 +19,7 @@ on:
       metal_commit:
         description: 'UniXNU/AdrenoMetal commit (main)'
         required: true
-        default: '0b7094bfdd221c210fb68b8927c3625d610df671'
+        default: 'a4f768f65f08cd7c1b1e33588a1d600774641049'
       xcode:
         description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
         required: true
