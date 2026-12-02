@@ -16,10 +16,22 @@ on:
         description: 'UniXNU commit (main)'
         required: true
         default: '0251c95b021d5bc023f388b63a5d9549106a6e99'
-      metal_commit:
-        description: 'UniXNU/AdrenoMetal commit (main)'
+      metal_repo:
+        description: 'AdrenoMetal git URL'
         required: true
-        default: 'a4f768f65f08cd7c1b1e33588a1d600774641049'
+        default: 'https://github.com/Allenwdk/AdrenoMetal.git'
+      metal_commit:
+        description: 'AdrenoMetal commit'
+        required: true
+        default: '68c292a533f10e10342b73b18da6a78baa68b244'
+      adreno_repo:
+        description: 'Adreno740/Adreno735 git URL'
+        required: true
+        default: 'https://github.com/Allenwdk/Adreno735.git'
+      adreno_commit:
+        description: 'Adreno740/Adreno735 commit'
+        required: true
+        default: '712b83d4af7cbcac6b3f82f3da302720f91099c2'
       xcode:
         description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
         required: true
@@ -67,7 +79,9 @@ jobs:
         run: |
           set -x
           git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
-          git -C drivers/AdrenoMetal fetch --depth 1 origin "${{ inputs.metal_commit || 'a4f768f65f08cd7c1b1e33588a1d600774641049' }}"
+          git -C drivers/Adreno740 fetch --depth 1 "${{ inputs.adreno_repo || 'https://github.com/Allenwdk/Adreno735.git' }}" "${{ inputs.adreno_commit || '712b83d4af7cbcac6b3f82f3da302720f91099c2' }}"
+          git -C drivers/Adreno740 checkout --detach FETCH_HEAD
+          git -C drivers/AdrenoMetal fetch --depth 1 "${{ inputs.metal_repo || 'https://github.com/Allenwdk/AdrenoMetal.git' }}" "${{ inputs.metal_commit || '68c292a533f10e10342b73b18da6a78baa68b244' }}"
           git -C drivers/AdrenoMetal checkout --detach FETCH_HEAD
           git -C drivers/Adreno740 rev-parse HEAD
           git -C drivers/AdrenoMetal rev-parse HEAD
