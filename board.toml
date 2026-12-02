@@ -589,8 +589,8 @@ tools = true
 # Which entry the countdown picks. "tools" reaches Tools -> Advanced Logger (the QR log exporter) on a
 # board with no usable keys; "xnu" is the normal boot.
 default = "xnu"
-dram_size = "0x17FE00000"            # XNU DRAM span 0x880000000..0x9FFE00000 (6 GiB - 2 MiB pram: 5 GiB main + 952 MiB high outside)
-dram_base = "0x880000000"            # /chosen/dram-base = 0x880000000 so arm_vm_outside_init() adopts +952 MiB high fragments
+dram_size = "0x13FE00000"            # XNU VM DRAM: this unit's whole high run (0x8C0000000-0xA0000000, 5 GiB).
+dram_base = "0x8C0000000"            # high DRAM range 0x8C0000000-0xA0000000; the ADT writes /chosen/dram-base
 skip_setup_tool = "scripts/seed-data-skip-setup.py"   # used by --skip-setup
 panic_screen = true                  # native XNU panic output; Font.h is vendored in scripts/
 # The signed root-policy bundle build-sheng-source-storage.py writes: with
@@ -761,9 +761,8 @@ kernel_args = [
   "ethernet=1",
   "battery=1",
   "uke-wifi=3",
-  # memory-outside and payload-disk-outside default to 1 (M6.0): adopts +952 MiB high DRAM fragments (0x880000000..0x8BBF00000)
-  # "memory-outside=0",
-  # "payload-disk-outside=0",
+  "memory-outside=0",
+  "payload-disk-outside=0",
   # "sheng-wifi-aj=1",
   "sheng-log=1",
   # "uke-log-first=2961408",
