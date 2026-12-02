@@ -62,6 +62,7 @@ include = [
   # keeping compatibility with older local UniXNU catalogs whose components.toml predates them.
   "GopFramebuffer", "QcomGeniSpi",
   "XnuPrelink", "DarwinBoot", "VerifiedRoot", "AirNir", "AdrenoPM4", "AdrenoFirmware", "ArmSmmu4K",
+  "Ath12kWifi",
 ]
 
 # The target OS image: the macOS 27.3 universal restore image (it replaced the iPad7,1 iPadOS 17.7.11 image
@@ -334,6 +335,8 @@ archives = [
   # compiled vtables back entry by entry to prove each one authenticates with the original slot's
   # diversity, and emits the branch stubs that bind them to the prelinked collection's own code.
   # configs/uke-macos_defconfig force-loads the archive; `usb=1` decides at boot whether it runs.
+  # bit157 USB debug owner: the CDC-ACM log console takes the DWC3, so the official
+  # host owner (build-qcom-dwc3.py) is off until the debug port is proven.
   "build-qcom-dwc3.py",
   # libQcaBluetooth.a (drivers/QcaBluetooth + SM7675 UART10 + WCN6750 WcnPower + BluetoothProbe):
   # upstream QcaBluetooth extended with WCN6750 (3 Mbaud, msbtfw12/msnv12) and macOS 27.3 /dev/cu.BLTH
@@ -628,6 +631,7 @@ kernel_args = [
   # PE_sync_panic_buffers) and then calls PEHaltRestart(kPEPanicRestartCPU). Note the remainder: that
   # reset goes through gIOPlatform, so a panic taken before an IOPlatformExpert exists still spins
   # (PEHaltRestartInternal returns -1) -- the stall probe and the lock watchdog cover that window.
+  "-uketextconsole",
   "debug=0x14a",
   # Round b170 (2026-11-13) switched the hand-rolled GIC path OFF and moved to the upstream one:
   #   * upstream's device records state it plainly - "Gunyah hypervisor: SGIs are not delivered, so
@@ -723,7 +727,7 @@ kernel_args = [
   "fb-bgra=1",
   "fb-half=2",
   "ca-triple-buffer=1",
-  "ca-free-wakeup=1",
+  # "ca-free-wakeup=1",
   # "uke-dpu-scanout=3",
   # "sheng-gpu-pool=1536",
   # Upstream macOS 27.3 display vsync & Data protection emulation (NativeLegacyDisplay + kpi_vfs):
@@ -756,10 +760,21 @@ kernel_args = [
   "offline-mobile-graphics-load=1",
   # Boot-time Ethernet en0 (ShengEthernet) + Adreno 732 GPU + AGXAccelerator + Metal handoff
   "ethernet=1",
+  "battery=1",
+  "uke-wifi=3",
+  "memory-outside=0",
+  "payload-disk-outside=0",
+  # "sheng-wifi-aj=1",
+  "sheng-log=1",
+  # "uke-log-first=2961408",
+  # "uke-log-last=61949946",
+  # "ath11k-debug-mask=0", (default 0x0 in WifiAth11k.cpp)
+  "interrupt-masked-debug-mode=0",
   "gpu-power=9",
   "gpu-metal=1",
-  "gpu-dcvs=1",
+  "gpu-dcvs=0",
   "fb-gpu=1",
+  "gpu-pool=0",
   "gpu-preempt=0",
   "offline-apfs-load=1",
   "apfs-boot-shim=1",
@@ -800,6 +815,7 @@ kernel_args = [
   # naming which of those failed. Same byte count as "usb=1", so the 1000-byte command line is untouched.
   # usb=0 during desktop bring-up to avoid 1 Hz beat console spam; restore usb=4 when testing USB.
   "usb=0",
+  "adsp=2",
   # "usb-rails=0",
   # "usb-host=5",
   # "uke-usb-otg=1",
@@ -820,9 +836,9 @@ kernel_args = [
   "disable-watchdogd=1",
   # "exec-log=1",
   "log=1",
-  "log-gpu=1",
-  "log-video=1",
-  "ci-mps=0",
+  # "log-gpu=1",
+  # "log-video=1",
+  # "ci-mps=0",
   # Parked sheng-log=1 / uke-log-first / uke-log-last to keep kernel_args <= 1000 B while
   # syncing UniXNU-sheng macOS 27.3 display/compositor arguments.
   # "nointr_consio=1",
@@ -970,6 +986,7 @@ kernel_args = [
   # not link, so this round also declares vmm-present in [adt.defaults.u32] — see the note there.
   # "sheng-pmgr=2",  # dropped: CONFIG_XNU_SHENG_PMGR is off; pmgr=2 satisfies payload.py
   "aks=1",
+  # "acm_fastsim=1",
   # The KeyStore implementation answers 0 by default while Apple's pairing check wants the
   # no-passcode state, which is 3 (Allenwdk/UniXNU-uke carries the same argument, added when the
   # lockdown session was being chased; docs/USB2-20261115.md records why).
@@ -1041,6 +1058,11 @@ text_fixups = [
 # and the GIC diag need a kernel that starts, so the node stays out for this round.
 tool = "scripts/make-uke-adt.py"
 chip_id = "6050"                      # T6050 (Mac17,11), synced with UniXNU-sheng macos-27.3-26C5035r
+owned_memory_outside_ranges = 16
+memory_excluded_ranges = 16          # DarwinBoot fills this with the within-window reserved ranges (pram window, boot stamps).      # Also adopt free lower DRAM on 8 GB Pad 7.
+                                      # Enabled after the uke_mark panic fix: the merged DarwinBoot only reserves the window head and
+                                      # relies on this table; without it XNU can allocate over the pram/mark/payload windows and freeze
+                                      # minutes into a boot (bt128). The old loader reserved the whole window, so bt126 did not need it.
 owned_memory_size = "0x130000000"     # 4.75 GiB (4864 MiB) of 5 GiB high run, matching kern.maxvnodes=78848.
                                       # Ladder if DarwinBoot reports Out of Resources or the VM misbehaves:
                                       # 0xC0000000 (3 GiB) -> 0x80000000 (2 GiB). 12 GB reference used 4.75 GiB.
@@ -1122,6 +1144,9 @@ secure-root-prefix = "md"
 # truthful value: no hardware text lockdown here. ctables/verify fixtures in the reference check the
 # missing/wrong-width/unprotected/protected cases; the missing case is this board until now.
 kernel-ctrr-to-be-enabled = 0
+# Disable DEVELOPMENT-kernel 500 us interrupt-masked panic (SCHED_HYGIENE_MODE_PANIC -> OFF),
+# which tripped at 533 us during bt162-wifi-live boot (osfmk/arm/arm_init.c:130).
+interrupt-masked-debug-mode = 0
 # `embedded-panic-log-size` deliberately absent: panic_region writes it, and
 # SecureDTGetProperty returns the FIRST property of a name, so a copy here wins
 # over the one that matches pram.reg -- which is how 0x380000 (the old
@@ -1169,6 +1194,7 @@ boot-uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 apfs-preboot-uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 
 [adt.chosen.bytes]
+mac-address-wifi0 = "020000756750"
 # The boot nonce itself. On Apple silicon iBoot writes it into /chosen and Image4 reads it back through
 # the magazine path; nothing on this board produces one, so the slot read fails for every magazine.
 boot-nonce = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"

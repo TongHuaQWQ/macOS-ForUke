@@ -27,7 +27,8 @@ local = "../UniXNU-sm7675-common"
 [[source]]
 name = "Adreno740"
 kind = "driver"
-# Local SM7675/A732-patched copy synced with UniXNU/Adreno740@2962e289c969
+# Local SM7675/A732-patched copy merged onto UniXNU/Adreno740@18384cb4f5ed (PR #32: status page,
+# SurfaceGenTable, Method-19 ABI dispatch, VM/submit rework) keeping the A732 deltas
 # (0x68000 GMU delta, TimerGmuLow 0x16220, 2196 KiB preempt record, GMU/GPU pool adopt).
 local = "drivers/Adreno740"
 
@@ -35,13 +36,18 @@ local = "drivers/Adreno740"
 name = "GopFramebuffer"
 kind = "driver"
 git = "https://github.com/UniXNU/GopFramebuffer.git"
-commit = "b0d812d578efa2acb005b66f73168891719af09a"
+# 96c18349 (upstream #13: snapshot pin, timed present, 3-stage pipeline) needs two pieces of the sheng
+# IOMobileFramebuffer ABI, both now ported from UniXNU-sheng@origin/main:
+#   22aa79e  IOMobileFramebufferLegacy::finfoSupportIOSharedQueue, slot 461, PAC 0xd3c1 (26C5035r)
+#   09c206b  queuedAfter(), walking OriginalLegacySwapRequest.next (kRequestNext)
+# scripts/build-macos27-legacy-display.py and legacy-display-26C5035r.json carry the same two changes.
+commit = "96c183498769aadd9af774ee71588570afb9b5e3"
 
 [[source]]
 name = "AdrenoMetal"
 kind = "driver"
 git = "https://github.com/UniXNU/AdrenoMetal.git"
-commit = "0b7094bfdd221c210fb68b8927c3625d610df671"
+commit = "a4f768f65f08cd7c1b1e33588a1d600774641049"
 
 # USB device mode, the way the same-device upstream runs it: the Qualcomm subclass of the original
 # AppleUSBXDCI in this fileset. Allenwdk/UniXNU-uke pins the same commit and drives it with the board
@@ -93,6 +99,14 @@ local = "drivers/QcomDwc3"
 name = "QcaBluetooth"
 kind = "driver"
 local = "drivers/QcaBluetooth"
+
+# The WCN6750/ath11k transport (UniXNU/Ath12kWifi@28de7b91): the port's WifiProbe/WifiAth11k/WifiNet call into
+# its nw_abi.h and the legacy-display archive compiles it when drivers/Ath12kWifi is materialised. A board copy,
+# for the same first-wins reason as QcomDwc3: the catalog's pin is never fetched when the tree already has it.
+[[source]]
+name = "Ath12kWifi"
+kind = "driver"
+local = "drivers/Ath12kWifi"
 
 # The instrumented ArmCpu. prepareGic() fails silently by design, so on a board where the timer never ticks
 # there is no way to tell "the driver never matched" from "mapGic/initDistributor/wakeRedistributor returned

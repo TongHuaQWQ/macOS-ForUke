@@ -462,7 +462,15 @@ def assembly_gate():
     # the file is listed with it, which is the half of the guarantee the compiler cannot provide.
     build = (ROOT / 'scripts' / 'build-boot-log.py').read_text()
     writer_line = [line for line in build.splitlines() if "'UkeAdvLogger.c'" in line]
-    flagged = bool(writer_line) and '-mstrict-align' in writer_line[0]
+    # UkeLastLog.c carries uke_mark() (the ml_io_map()ed boot-mark window), so it needs the backend
+    # guarantee too. Its source tuple spans several lines, so check the block, not one line.
+    last_log = ''
+    start = build.find("('UkeLastLog.c'")
+    end = build.find("('MissingKernelSymbols.c'")
+    if start >= 0 and end > start:
+        last_log = build[start:end]
+    flagged = (bool(writer_line) and '-mstrict-align' in writer_line[0]
+               and '-mstrict-align' in last_log)
     return bad, caught, flagged
 
 
@@ -596,7 +604,7 @@ def self_tests():
         if not caught:
             raise SystemExit('FAIL: the negative control was not caught, so the gate proves nothing')
         if not flagged:
-            raise SystemExit('FAIL: scripts/build-boot-log.py does not compile UkeAdvLogger.c with '
+            raise SystemExit('FAIL: scripts/build-boot-log.py does not compile the boot-log writer(s) with '
                              '-mstrict-align, so the optimiser may merge the byte stores again')
         print(f'ok   self-test 8 asm-align  no wide store in the writer\'s aarch64 code, -mstrict-align is '
               f'in the build, and the pre-fix shape is caught ({len(caught)} stores)')

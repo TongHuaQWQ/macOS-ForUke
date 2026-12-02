@@ -106,7 +106,7 @@ bool native_legacy_dp_debug() {
 extern "C" __attribute__((weak))
 void uke_usb_pm_snapshot(IOService *) {}
 
-extern "C"
+extern "C" __attribute__((weak))
 uint32_t uke_ufs_dpu_map_external(unsigned, const uint64_t *, unsigned) {
     return 0;
 }

@@ -234,3 +234,4 @@ zzzzzzzzzzzzzzzzzzzzzzzzzz-uke-usb-enumeration-power.patch
 # which is before arm_vm_init() at +0x768, so the bootstrap pmap is not up yet. The official entry
 # probe (patch-xnu-entry-probe.py) asked the same questions without touching the kernel source:
 # b185 (pre-marks kernel, checkpoint at _PE_init_platform) self-reset, the marks kernel did not.
+zzzzzzzzzz-sheng-sigp-reinit-assert.patch

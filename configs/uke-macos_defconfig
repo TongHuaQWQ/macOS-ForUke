@@ -241,7 +241,12 @@ CONFIG_XNU_QCOM_USB_DEBUG=n
 # BluetoothProbe, built by scripts/build-qca-bluetooth.py). Started from bsd_autoconf() by
 # patches/xnu/zzzzzzzzzzzzzzzzzzzz-uke-bluetooth-start.patch (gated by `bluetooth=1` in kernel_args);
 # BluetoothFirmware.c is already compiled into libShengUfs.a by build-sheng-source-storage.py.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/uke-ufs-log/libUkeUfsLog.a -Wl,-force_load,{tree}/build/software-aes/libSoftwareAES.a -Wl,-force_load,{tree}/build/qcom-dwc3/libQcomDwc3.a -Wl,-force_load,{tree}/build/qca-bluetooth/libQcaBluetooth.a"
+# The freestanding UFS log transport is NOT force-loaded while the source-storage driver is in the
+# kernel: drivers/ShengUfs/NativeUfs.cpp already exports native_ufs_log_open/write/sync against the
+# controller it owns, and that is the copy the log writer must use. The force-loaded one stops the
+# firmware request list and programs the stream itself, which is exactly what the running driver
+# cannot survive -- and why every window read back as zero (bt96).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/software-aes/libSoftwareAES.a -Wl,-force_load,{tree}/build/qcom-dwc3/libQcomDwc3.a -Wl,-force_load,{tree}/build/qca-bluetooth/libQcaBluetooth.a"
 # The source storage runtime and where its root-policy tables travel. These keys are the official ones —
 # Allenwdk/UniXNU-uke sets exactly this set for this device (configs/uke_ipados27_defconfig:20-23) — and
 # they reach the scripts through xnu_env(), which turns every CONFIG_XNU_* into the XNU_* variable of the

@@ -60,6 +60,12 @@ extern volatile uint32_t boot_log_rounds;
 #if defined(UKE_SOURCE_STORAGE_LOG) && !defined(UKE_LOG_USERDATA)
 #define UKE_LOG_USERDATA 1
 #endif
+// The source-storage build compiles this file as libShengUfs.a's writer (build-sheng-source-storage.py),
+// and that driver owns the controller: the freestanding transport (and its ufs_log_start) is not in that
+// link at all, so the start must be a local no-op or the archive stops with an undefined symbol.
+#if defined(UKE_SOURCE_STORAGE_LOG) && !defined(UKE_LOG_DRIVER_MANAGED)
+#define UKE_LOG_DRIVER_MANAGED 1
+#endif
 #ifndef UKE_LOG_USERDATA
 #define UKE_LOG_USERDATA 0
 #endif
@@ -423,7 +429,16 @@ int native_ufs_log_sync(void);
 // so an unbounded retry would keep re-entering that sequence. UKE_UFS_START_ATTEMPTS spaced ticks is
 // enough to ride out an early failure and still stop for good afterwards.
 #define UKE_UFS_START_ATTEMPTS 5
-int ufs_log_start(const char **why);
+#if defined(UKE_LOG_DRIVER_MANAGED)
+// The source-storage driver owns the controller and exports native_ufs_log_* itself; there is no second
+// transport to attach (and starting one would stop the driver's request list).
+int ufs_log_start(const char **why) { if (why) *why = ""; return 1; }
+#else
+// The freestanding transport (package/UfsLogKernel.c) defines it. Weak, so a kernel without that archive
+// still links; arm64e turns the reference into an authenticated $auth_ptr, which is why this branch is
+// only used by configurations that force-load the archive.
+int ufs_log_start(const char **why) __attribute__((weak_import));
+#endif
 // The pram beacon slot (+0x1100) is what the firmware's menu prints on the NEXT boot when it finds no
 // panic text, so it is the one channel that says whether the userdata writer got anywhere without a
 // working USB console, a readable window, or a surviving msgbuf. Declared here because its definition
@@ -450,6 +465,7 @@ static bool ukeUfsStarted;
 static unsigned ukeUfsStartAttempts;
 static bool ukeUfsOpen;
 static bool ukeUfsRefused;
+static unsigned ukeUfsRetryRounds;
 static uint64_t ukeUfsBlocks;
 static uint64_t ukeUfsSeq;
 static uint64_t ukeUfsCursor;
@@ -497,14 +513,23 @@ uke_ufs_publish(void)
 	// succeeds, and it is what makes native_ufs_log_* exist at all without CONFIG_XNU_NATIVE_UFS.
 	if (!ukeUfsStarted) {
 		const char *why = "";
+#if defined(UKE_LOG_DRIVER_MANAGED)
 		if (!ufs_log_start(&why)) {
+#else
+		if (ufs_log_start && !ufs_log_start(&why)) {
+#endif
 			if (++ukeUfsStartAttempts < UKE_UFS_START_ATTEMPTS) {
 				return;
 			}
+			/* Keep retrying: one line per round of attempts, so the reason stays on a console
+			 * screen instead of scrolling off once at the second second of the boot. */
 			IOLog("UkeLastLog: userdata log transport unavailable: %s\n",
 			    why != NULL && why[0] != '\0' ? why : "(no reason)");
 			uke_last_log_beacon("UKELOG-NOTRANSPORT");
-			ukeUfsRefused = true;
+			ukeUfsStartAttempts = 0;
+			if (++ukeUfsRetryRounds > 30) {
+				ukeUfsRefused = true;
+			}
 			return;
 		}
 		ukeUfsStarted = true;
@@ -515,13 +540,15 @@ uke_ufs_publish(void)
 		const char *why = "";
 		uint64_t first = 0, blocks = 0;
 		if (!native_ufs_log_open(&first, &blocks, &why)) {
-			// The geometry arrives as uke-log-first/uke-log-last from board.toml, and hostLogOpen
-			// already knows the transport answered a NOP OUT, so none of these reasons is going to
-			// change on a later tick.
-			IOLog("UkeLastLog: userdata log window unavailable: %s\n",
-			    why != NULL && why[0] != '\0' ? why : "(no reason)");
-			uke_last_log_beacon("UKELOG-NOWINDOW");
-			ukeUfsRefused = true;
+			// "off" and "no root layout" are the normal states before ShengUfs
+			// finishes mounting the root layout; keep retrying until it is ready.
+			if (why != NULL && strcmp(why, "off") != 0 &&
+			    strcmp(why, "no root layout") != 0) {
+				IOLog("UkeLastLog: userdata log window unavailable: %s\n",
+				    why[0] != '\0' ? why : "(no reason)");
+				uke_last_log_beacon("UKELOG-NOWINDOW");
+				ukeUfsRefused = true;
+			}
 			return;
 		}
 		ukeUfsBlocks = blocks;
@@ -831,13 +858,18 @@ uke_last_log_beacon(const char *text)
  *   6 GIC armed (uke-gic)   7 spare
  *
  * Writing is a plain store into an ml_io_map()ed page: no locks, no console, safe from any context,
- * including before the scheduler exists and from a secondary CPU.
+ * including before the scheduler exists and from a secondary CPU.  The stores must stay byte-wide and
+ * volatile, exactly like uke_last_log_beacon above: ml_io_map() is Device memory, where an unaligned
+ * 32-bit store is an alignment fault, and -O2 happily turns `while (i < 32) at[i++] = 0;` into a
+ * `str wzr, [x8, x9]` at the text's (arbitrary) length.  That is not hypothetical: the 26-character
+ * "ADV:NONE 00000000 00000000" mark (UkeAdvLogger's slot 7) panicked the kernel at uke_mark+0xa8 with
+ * ESR 0x96000061 and FAR = mark base + 0x2da, i.e. the first zero-fill word at offset 26 in slot 7.
  */
 void
 uke_mark(unsigned int slot, const char *text)
 {
 	static vm_offset_t base;
-	char *at;
+	volatile unsigned char *at;
 	unsigned i = 0;
 
 	if (slot >= 8) {
@@ -849,9 +881,9 @@ uke_mark(unsigned int slot, const char *text)
 			return;
 		}
 	}
-	at = (char *)(base + UKE_MARK_OFFSET + (vm_offset_t)slot * 0x40);
+	at = (volatile unsigned char *)(base + UKE_MARK_OFFSET + (vm_offset_t)slot * 0x40);
 	while ((i < 31) && (text[i] != '\0')) {
-		at[i] = text[i];
+		at[i] = (unsigned char)text[i];
 		i++;
 	}
 	while (i < 32) {

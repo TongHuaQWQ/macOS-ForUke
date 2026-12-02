@@ -19,6 +19,11 @@ KERN_EXEC_RECORD = 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/
 # half stays out of the pram-only configurations (CONFIG_XNU_BOOT_LOG without the switch), where
 # nothing defines those symbols and the object would fail the link.
 USERDATA_LOG = os.environ.get('XNU_LOG_USERDATA') == '1'
+# With the source-storage driver in the kernel (CONFIG_XNU_SOURCE_STORAGE=y) that driver already
+# exports native_ufs_log_open/write/sync against the controller it owns, so the writer must not
+# attach a second transport: UkeLastLog.c then compiles a no-op ufs_log_start() instead of the
+# freestanding one, and the window goes through the driver.
+DRIVER_MANAGED_LOG = os.environ.get('XNU_SOURCE_STORAGE') == '1'
 
 
 def compile_source(source, record_name, obj, extra=()):
@@ -46,7 +51,15 @@ def compile_source(source, record_name, obj, extra=()):
 
 
 sources = [
-    ('UkeLastLog.c', STARTUP_RECORD, 'UkeLastLog.o', ['-DUKE_LOG_USERDATA=1'] if USERDATA_LOG else []),
+    # uke_mark() writes the 32-byte boot-mark slots in an ml_io_map()ed Device window, and XNU runs
+    # SCTLR_EL1.A=1. The -O2 backend turned the zero-fill tail into `str wzr,[x8,x9]`; a 26-character
+    # "ADV:NONE ..." mark then faulted at uke_mark+0xa8 with esr 0x96000061 / FAR ending in 0x2da.
+    # The source is volatile byte stores now, and -mstrict-align is the same backend guarantee
+    # UkeAdvLogger.c already carries (b257 was the same class of bug).
+    ('UkeLastLog.c', STARTUP_RECORD, 'UkeLastLog.o',
+     (['-DUKE_LOG_USERDATA=1'] if USERDATA_LOG else []) +
+     (['-DUKE_LOG_DRIVER_MANAGED=1'] if USERDATA_LOG and DRIVER_MANAGED_LOG else []) +
+     ['-mstrict-align']),
     # Kernel entry points this configuration does not build but the prelinked
     # fileset calls by name (csr_check and friends).
     ('MissingKernelSymbols.c', STARTUP_RECORD, 'MissingKernelSymbols.o', []),

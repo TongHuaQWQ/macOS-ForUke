@@ -102,7 +102,7 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,ui
 struct OriginalLegacySwapRequest;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
 static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
-static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']};
+static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
@@ -129,6 +129,13 @@ public:
  const OriginalLegacySwapRequest *pendingSwapRequest() const {{
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));return request;
+ }}
+ // Ported from UniXNU-sheng@09c206b (build-gop-legacy-display-27.py): GopFramebuffer 96c1834 walks
+ // the pending tail queue, and the link is the request's next field, not a vtable slot.
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));return next;
  }}
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
@@ -310,11 +317,12 @@ def compile_cpp(src, dst, extra=()):
 c_record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
 
 
-def compile_c(src, dst, extra=()):
-    cmd, args, i = [], native_arguments(c_record['arguments']), 0
+def compile_c(src, dst, extra=(), record=None):
+    rec = c_record if record is None else json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / record).read_text().strip().rstrip(','))
+    cmd, args, i = [], native_arguments(rec['arguments']), 0
     while i < len(args):
         value = args[i]
-        if value == c_record['file']:
+        if value == rec['file']:
             cmd.append(str(src))
         elif value == '-o':
             cmd += ['-o', str(dst)]
@@ -327,7 +335,7 @@ def compile_c(src, dst, extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Wno-unknown-warning-option', '-Wno-unused-parameter', *extra]
-    run(cmd, cwd=c_record['directory'])
+    run(cmd, cwd=rec['directory'])
 
 
 KITS = ROOT / 'kits/uke'
@@ -637,6 +645,80 @@ if hid_abi_path.is_file():
     ]
     print(f'HID+Touch: {len(hid_bindings)} IOHIDDevice bindings, vtables {hid_vtables} match {BUILD} diversities')
 
+# SM7675 ADSP + Battery + Charging + PMIC GLINK / UCSI (reads ADSP firmware from modem_a over UFS).
+remoteproc = ROOT / 'kits/Sm7675Platform/remoteproc'
+# The tree links only the kits its catalog knows (Sm8550Platform here); the SM7675 remoteproc kit is a
+# directory of the device repository, reachable through the kits/uke symlink (-> <device>/package).
+if not remoteproc.is_dir():
+    device_kit = Path(KITS).resolve().parent / 'kits/Sm7675Platform/remoteproc'   # kits/uke -> <device>/package
+    if device_kit.is_dir():
+        remoteproc = device_kit
+if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').is_file():
+    BATT_OUT = OUT / 'adsp-battery'
+    BATT_OUT.mkdir(exist_ok=True)
+    # ShengBattery.cpp includes drivers/QcomDwc3/QcomUcsi.h. The tree links only the kits its catalog knows,
+    # so the USB driver's directory is resolved the same way the SM7675 kit is: tree first, device second.
+    device_root = Path(KITS).resolve().parent
+    usb_drivers = ROOT / 'drivers/QcomDwc3'
+    if not (usb_drivers / 'QcomUcsi.h').is_file():
+        usb_drivers = device_root / 'drivers/QcomDwc3'
+    rp_inc = ('-I', str(remoteproc), '-I', str(KITS), '-I', str(usb_drivers))
+    compile_cpp(remoteproc / 'Sm7675RemoteProc.cpp', BATT_OUT / 'Sm7675RemoteProc.o', rp_inc)
+    compile_cpp(remoteproc / 'Sm7675Scm.cpp', BATT_OUT / 'Sm7675Scm.o', rp_inc)
+    compile_cpp(KITS / 'AdspProbe.cpp', BATT_OUT / 'AdspProbe.o', rp_inc)
+    compile_cpp(KITS / 'BatteryProbe.cpp', BATT_OUT / 'BatteryProbe.o', rp_inc)
+    compile_cpp(KITS / 'ShengBattery.cpp', BATT_OUT / 'ShengBattery.o',
+                (*rp_inc, '-I', str(usb_drivers), '-I', str(ROOT / 'drivers/GopFramebuffer')))
+    battery_late = BATT_OUT / 'ShengBattery.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp',
+         BATT_OUT / 'ShengBattery.o', battery_late])
+    extra_objects += [
+        BATT_OUT / 'Sm7675RemoteProc.o', BATT_OUT / 'Sm7675Scm.o',
+        BATT_OUT / 'AdspProbe.o', BATT_OUT / 'BatteryProbe.o', battery_late,
+    ]
+    for stem in ('ShengGpr', 'ShengBattmgr', 'ShengQrtr'):
+        compile_c(KITS / (stem + '.c'), BATT_OUT / (stem + '.o'), rp_inc)
+        extra_objects.append(BATT_OUT / (stem + '.o'))
+    # QcomRpmh.c uses sm7675_rp_* namespaced symbols so it never collides with libQcomDwc3.a's 8-arg QcomRpmh.o.
+    for stem in ('QcomMdt', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'QcomQrtr', 'FatVolume'):
+        compile_c(remoteproc / (stem + '.c'), BATT_OUT / (stem + '.o'), rp_inc)
+        extra_objects.append(BATT_OUT / (stem + '.o'))
+    compile_c(KITS / 'AdspFirmware.c', BATT_OUT / 'AdspFirmware.o',
+              (*rp_inc, '-I', str(ROOT / 'drivers/Ath12kWifi/include')), record='bsd/DEVELOPMENT/kern_exec.o.json')
+    extra_objects.append(BATT_OUT / 'AdspFirmware.o')
+    print('ADSP+Battery+PMIC-GLINK: compiled Sm7675 remoteproc, AdspProbe, ShengBattery, ShengBattmgr, AdspFirmware')
+
+# SM7675 WCN6750 / WPSS / ath11k Wi-Fi (reads WPSS/regdb/bdf firmware from modem_a over UFS).
+qmi_module = ROOT / 'drivers/Ath12kWifi'
+if (KITS / 'WifiProbe.cpp').is_file() and (qmi_module / 'tools/stage-wcn6750-qmi.py').is_file():
+    WIFI_OUT = OUT / 'wcn6750-wifi'
+    WIFI_OUT.mkdir(exist_ok=True)
+    wifi_inc = ('-I', str(remoteproc), '-I', str(KITS), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(qmi_module / 'include'))
+    compile_cpp(KITS / 'WifiAth11k.cpp', WIFI_OUT / 'WifiAth11k.o', wifi_inc)
+    compile_cpp(KITS / 'WifiProbe.cpp', WIFI_OUT / 'WifiProbe.o', wifi_inc)
+    compile_cpp(KITS / 'WifiNet.cpp', WIFI_OUT / 'WifiNet.o', wifi_inc)
+    wifi_net_late = WIFI_OUT / 'WifiNet.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+         WIFI_OUT / 'WifiNet.o', wifi_net_late])
+    extra_objects += [WIFI_OUT / 'WifiAth11k.o', WIFI_OUT / 'WifiProbe.o', wifi_net_late]
+    for stem in ('WifiQrtr', 'WifiQmiSupport'):
+        compile_c(KITS / (stem + '.c'), WIFI_OUT / (stem + '.o'), wifi_inc, record='bsd/DEVELOPMENT/kern_exec.o.json')
+        extra_objects.append(WIFI_OUT / (stem + '.o'))
+    ath11k_output = OUT / 'ath11k-wifi'
+    ath11k_lines = run(['python3', str(ROOT / 'scripts/build-ath11k-wifi.py'), str(qmi_module), str(ath11k_output), '--target', TRIPLE], text=True)
+    ath11k_objects = [Path(line[4:]) for line in ath11k_lines.splitlines() if line.startswith('OBJ ')]
+    if not ath11k_objects:
+        ath11k_objects = sorted(ath11k_output.glob('*.o'))
+    require(len(ath11k_objects) > 90, f'ath11k stack objects present ({len(ath11k_objects)})')
+    qmi_output = OUT / 'wcn6750-qmi'
+    qmi_lines = run(['python3', str(ROOT / 'scripts/build-wcn6750-qmi.py'), str(qmi_module), str(qmi_output), '--target', TRIPLE], text=True)
+    qmi_objects = [Path(line[4:]) for line in qmi_lines.splitlines() if line.startswith('OBJ ')]
+    require(len(qmi_objects) == 2, f'Both WCN6750 QMI objects present ({len(qmi_objects)})')
+    extra_objects += qmi_objects + ath11k_objects
+    print(f'WiFi(WCN6750/ath11k): compiled WifiProbe, WifiAth11k, WifiNet, {len(ath11k_objects)} ath11k + {len(qmi_objects)} QMI objects')
+
 keystore_source = ROOT / 'kits/uke/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
@@ -663,6 +745,10 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
     ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
     ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h',
+    ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
+    ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
+    ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
+    ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
     source,
     ROOT / 'scripts' / ABI_PATH.name,
     keystore_source,

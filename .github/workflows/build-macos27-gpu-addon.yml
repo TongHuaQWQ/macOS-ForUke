@@ -67,7 +67,7 @@ jobs:
         run: |
           set -x
           git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
-          git -C drivers/AdrenoMetal fetch --depth 1 origin "${{ inputs.metal_commit || '0b7094bfdd221c210fb68b8927c3625d610df671' }}"
+          git -C drivers/AdrenoMetal fetch --depth 1 origin "${{ inputs.metal_commit || 'a4f768f65f08cd7c1b1e33588a1d600774641049' }}"
           git -C drivers/AdrenoMetal checkout --detach FETCH_HEAD
           git -C drivers/Adreno740 rev-parse HEAD
           git -C drivers/AdrenoMetal rev-parse HEAD
@@ -120,7 +120,7 @@ jobs:
             UniXNU/.cache/mesa-venv
             ~/.cargo/registry
             ~/.cargo/git
-          key: macos27-gpu-addon-v2-${{ runner.arch }}-${{ inputs.core_commit || 'b04f131da9151182dbb26ce4e638fa8acc2933ac' }}-${{ inputs.metal_commit || '0b7094bfdd221c210fb68b8927c3625d610df671' }}
+          key: macos27-gpu-addon-v2-${{ runner.arch }}-${{ inputs.core_commit || 'b04f131da9151182dbb26ce4e638fa8acc2933ac' }}-${{ inputs.metal_commit || 'a4f768f65f08cd7c1b1e33588a1d600774641049' }}
 
       - name: Prepare Mesa checkout and record Adreno 732 (0x43030b00) patch
         working-directory: UniXNU

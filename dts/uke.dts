@@ -57,6 +57,19 @@
         compatible = "arm,psci-1.0";
         method = "smc";
     };
+
+    // The Wi-Fi identity wifid waits for (synced from Allenwdk/UniXNU-uke dts/uke.dts).
+    // com.apple.wifid is a RunAtLoad + KeepAlive job whose launchd cache entry carries
+    //   _LimitLoadToDeviceTree = [wlan, marconi-wifi, centauri-alpha, centauri-alpha-protium]
+    // and that condition is checked against this device tree, which the boot image hands
+    // the kernel. Without a node named wlan, wifid never starts, and everything that lists
+    // wireless interfaces (the network configuration's namer included) waits for it -- which
+    // is the boot stall we have been chasing, and why Settings had no Wi-Fi pane.
+    wlan {
+        compatible = "qcom,wcn7850";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
 };
 
 // AMP/Edge requires an explicit E/P type per core: a missing type becomes SMP and

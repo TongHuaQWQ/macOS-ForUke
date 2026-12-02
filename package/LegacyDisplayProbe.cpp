@@ -267,6 +267,13 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
+    if(native_legacy_swap_validation_calls<=16) {
+        IOLog("UKE DISP: validateSwap #%u acc=%u reason=%u size=%ux%u surf=%llux%llu fmt=%08x pl=%llu\n",
+              (unsigned)native_legacy_swap_validation_calls,accepted?1u:0u,reason,
+              (unsigned)native_legacy_rej_size[0],(unsigned)native_legacy_rej_size[1],
+              (unsigned long long)native_legacy_rej_surface[0],(unsigned long long)native_legacy_rej_surface[1],
+              (unsigned)native_legacy_rej_surface[2],(unsigned long long)native_legacy_rej_surface[3]);
+    }
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
 }
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
@@ -284,6 +291,11 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
     if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
     native_legacy_transfer_status=status;native_legacy_transfer_request=(uintptr_t)request;native_legacy_transfer_bytes=bytes;
+    if(native_legacy_transfer_calls<=16) {
+        IOLog("UKE DISP: transfer #%u status=%08x bytes=%llu prep_reason=%u tries=%u\n",
+              (unsigned)native_legacy_transfer_calls,(unsigned)status,(unsigned long long)bytes,
+              (unsigned)native_legacy_prepare_reason,(unsigned)native_legacy_prepare_attempts);
+    }
     if(status!=kIOReturnSuccess && boot_progress_stage) {
         char message[120];snprintf(message,sizeof(message),"DISPLAY COPY FAILED status=%08x prepare=%u tries=%u",
           (unsigned)status,native_legacy_prepare_reason,native_legacy_prepare_attempts);
@@ -526,6 +538,13 @@ extern "C" void sheng_ethernet_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
+// Optional probes: the ADSP/battery/Wi-Fi archives are only linked into the shipping configuration, and the
+// bootstrap kernel links this archive without them. Weak, so the link does not depend on archive order.
+extern "C" void sheng_adsp_probe(void) __attribute__((weak_import));
+extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
+extern "C" void uke_wpss_probe(void) __attribute__((weak_import));
+extern "C" void uke_usb_probe(void) __attribute__((weak_import));
+extern "C" void sheng_cpufreq_probe(void) __attribute__((weak_import));
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
 namespace {
@@ -536,6 +555,14 @@ void busyReport(void *, wait_result_t) {
     bool threadsShown = false;
     for (unsigned round = 1; round <= 60; ++round) {
         IOSleep(10000);
+        if (round <= 12) {
+            IOLog("UKE DISP STAT: r=%u stage=%u val=%u acc=%u rej=%u rsn=%u xfer=%u xst=%08x copy=%llu frm=%u pm=%u/%u\n",
+                  round, (unsigned)native_legacy_stage, (unsigned)native_legacy_swap_validation_calls,
+                  (unsigned)native_legacy_swap_accepted_count, (unsigned)native_legacy_swap_rejected_count,
+                  (unsigned)native_legacy_rej_reason, (unsigned)native_legacy_transfer_calls,
+                  (unsigned)native_legacy_transfer_status, (unsigned long long)native_legacy_copy_n,
+                  (unsigned)native_legacy_frame_count, (unsigned)native_legacy_pm_stage, (unsigned)native_legacy_pm_calls);
+        }
         IOService *root = IOService::getServiceRoot();
         const UInt32 busy = root ? root->getBusyState() : 0;
         char line[400];
@@ -585,6 +612,15 @@ void native_legacy_display_late_probe(void) {
     sheng_gpu_power_probe();
     native_touch_probe();
     native_hid_input_probe();
+    // The ADSP / battery / Wi-Fi probes are owner diagnostics whose archives this configuration does not link
+    // (they are built by archive steps the desktop-only defconfig does not run). Calling them through arm64e
+    // authenticated pointers still leaves the link with three undefined symbols, so they stay off until the
+    // archives are wired in; the declarations above remain weak so enabling them is a two-line change.
+    if (sheng_adsp_probe) sheng_adsp_probe();
+    if (sheng_battery_probe) sheng_battery_probe();
+    if (uke_wpss_probe) uke_wpss_probe();
+    if (uke_usb_probe) uke_usb_probe();
+    if (sheng_cpufreq_probe) sheng_cpufreq_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
