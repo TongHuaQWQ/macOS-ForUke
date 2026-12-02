@@ -13,7 +13,6 @@ struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;siz
     uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;
     bool held() const {return descriptor || grant;}};
 class IOMemoryDescriptor;
-class IOMemoryMap;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
 struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
@@ -25,6 +24,9 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation
 /* The same over whole physical pages of DRAM, through the kernel's physical aperture: data cache lines are physically tagged, so this
  * reaches lines another task's mapping left (an imported IOSurface). Apple's sys_dcache_flush is only a DSB, so user space cannot. */
 IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);
+/* Maintain a logical BO range through its ordered physical spans. */
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *,size_t count,
+    size_t offset,size_t bytes,NativeAdrenoCacheOperation);
 /* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t count,bool write_combined);
 /* int-100 found a write-combined BO's page back at the default (cacheable) attribute with dirty IB lines: XNU's view machinery sets a page's
@@ -67,7 +69,6 @@ class NativeAdrenoMemory final {
     int32_t owner_pid_=0;   /* the process that allocated a system BO or made an import, for the holders' tables */
     bool shared_=false;
     bool prepared_=false,quarantined_=false,write_combined_=false,system_=false,borrowed_=false,owned_=false;
-    IOMemoryMap *adopted_map_=nullptr;
     bool import_noted_=false;   /* an import counted in native_adreno_import_memory until release() */
     bool synchronized_=false;   /* declareSynchronized(): its writers keep the device's view current themselves */
     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
@@ -97,12 +98,14 @@ public:
      * one: such a BO has a grant instead of a descriptor, costs the VM no page, and its client views map its physical runs. Whatever
      * the pool does not serve takes the descriptor path above. */
     IOReturn allocateSystem(size_t bytes,unsigned output_bits,size_t byte_budget,bool write_combined,
-        struct NativeAdrenoSystemPages *prepared=nullptr);
+        struct NativeAdrenoSystemPages *prepared=nullptr,bool coherent=false);
     /* allocateSystem's slow part, which needs no driver state: the descriptor made and wired (the VM's zero fill and attribute) and, for
-     * default-attribute pages, the zero fill written back. The caller does it before taking the driver's lock (i14aef633e: 5454 BoAllocs
-     * held it 4.0 s, every other process's submit waiting); allocateSystem adopts it, and discardSystem gives back one it did not take. */
+     * default-attribute pages, the zero fill written back (skipped when the GPU maps owned BOs IO-coherently). The caller does it before
+     * taking the driver's lock (i14aef633e: 5454 BoAllocs held it 4.0 s, every other process's submit waiting); allocateSystem adopts it,
+     * and discardSystem gives back one it did not take. */
     /* output_bits: the client's physical address width, for pool pages (0: the descriptor path only). */
-    static IOReturn prepareSystem(size_t bytes,bool write_combined,struct NativeAdrenoSystemPages *out,unsigned output_bits=0);
+    static IOReturn prepareSystem(size_t bytes,bool write_combined,struct NativeAdrenoSystemPages *out,unsigned output_bits=0,
+        bool coherent=false);
     static void discardSystem(struct NativeAdrenoSystemPages *);
     /* Memory pressure: the system could not give a user BO its memory (allocateSystem failed); cleared by the next one that succeeds.
      * Clients read it in Query and give their cached BOs back. */
@@ -116,9 +119,6 @@ public:
     /* Takes over a contiguous block another object owns (its kernel mapping, physical address and size), zeroed here; release() only
      * forgets it. The process address spaces' page tables come from such blocks, reserved cacheable at bring-up. */
     IOReturn borrow(void *mapping,uint64_t physical,size_t bytes);
-    /* Adopts a reserved physical region outside the kernel's DRAM (e.g., GMU Pool at 0xc8000000),
-     * mapped write-combined and zero-filled via 8-byte stores (never DC ZVA). */
-    IOReturn adopt(uint64_t physical,size_t bytes,unsigned output_bits);
     bool imported() const {return imported_!=nullptr;}
     /* Memory from allocateSystem: the VM owns its pages' attribute, and its client views map the descriptor. */
     bool system() const {return system_;}
@@ -146,16 +146,16 @@ public:
      * decide without calling publishForDevice use the same answer. Never for pool pages: the kernel has no cacheable mapping of them
      * to maintain them through, and the pool drops whatever a client's own view cached before the pages change hands. */
     bool holdsCpuLines(bool include_write_combined) const
-    {return !grant_ && !adopted_map_ && !(imported_ && owner_uncached_) && !(write_combined_ && !include_write_combined);}
+    {return !grant_ && !(imported_ && owner_uncached_) && !(write_combined_ && !include_write_combined);}
     /* Whether reassertWriteCombined has pages to look at. */
-    bool reassertable() const {return write_combined_ && span_count_ && !system_ && !adopted_map_;}
+    bool reassertable() const {return write_combined_ && span_count_ && !system_;}
     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for system memory:
      * XNU set the pages of BOs whose views mapped their physical pages back to the default attribute as it tore a device-pager view down
      * (int-160: 123847 pages; untagged-2319cf3e5: 685208 pages, 3.8 s of submissions), while a view of a VM object maps it with the
      * object's own attribute. The submissions' line audit still covers every object. */
     IOReturn reassertWriteCombined(uint32_t *reset) const
     {return reassertable()?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
-    bool backed() const {return descriptor_ || grant_ || imported_ || borrowed_ || adopted_map_;}
+    bool backed() const {return descriptor_ || grant_ || imported_ || borrowed_;}
     /* Refuses device references/quarantine; only clears ownership after real
      * descriptor complete() succeeds. No automatic reset or resource recycling. */
     IOReturn release();

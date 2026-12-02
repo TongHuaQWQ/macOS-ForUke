@@ -2,6 +2,7 @@
 #ifndef NATIVE_GPU_LATENCY_H
 #define NATIVE_GPU_LATENCY_H
 #include <stdint.h>
+#include "NativeGpuTrace.h"
 
 /* Runtime stages kept in the render server's frame trace: command, memory,
  * completion and scheduling. */
@@ -13,9 +14,13 @@ static inline bool native_gpu_latency_stage(uint32_t stage) {
  * each process's Metal refusals (event 65, the text of what failed) and the
  * render server's GMEM swap trace (Turnip passes 36, transfers 37, attachments
  * 44; Turnip sends them only with SHENG_GPU_TRACE). */
-static inline bool native_gpu_latency_event(uint32_t event,const uint64_t *,uint32_t) {
+static inline bool native_gpu_latency_event(uint32_t event,const uint64_t *values,uint32_t count) {
     switch(event) {
-    case 1:case 3:case 10:case 11:case 20:case 21:case 22:case 23:case 36:case 37:case 44:case 63:case 65:case 66:case 70:return true;
+    case 1:case 3:case 10:case 11:case 20:case 21:case 22:case 23:case 36:case 37:case 44:case 63:case 65:case 70:case 72:return true;
+    case 66:case 67:return count==12;
+    case 68:return count==11;
+    case 69:return count==12 && values && (values[11]==31 || values[11]==0x4252001f || values[11]==0x4252021f);
+    case GpuTraceSubmitRejected:return count==9;
     default:return false;
     }
 }

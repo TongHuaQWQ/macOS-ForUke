@@ -157,12 +157,17 @@ IOReturn NativeAdrenoRing::ibBefore(uint32_t rptr,uint64_t *iova,uint32_t *dword
 }
 IOReturn NativeAdrenoRing::stallState(uint32_t *out)
 {
+    if(!out)return kIOReturnBadArgument;
+    return diagnosticState(out)?poison():kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::diagnosticState(uint32_t *out) const
+{
     static const uint32_t regs[NativeAdrenoRingStallWords]={
         0x0210,0x0211,0x0212,0x0213,0x0201,0x0821,0x0825,0x0824,RingRptr,RingWptr,
         0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
     if(!out)return kIOReturnBadArgument;
     for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
-        if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
+        if(io_.read32(io_.cookie,regs[i],&out[i]))return kIOReturnIOError;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoRing::kick()
@@ -404,6 +409,32 @@ IOReturn NativeAdrenoRing::restoreWptr()
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(!restore_wptr_)return kIOReturnSuccess;
     if(writeWptr(next_))return kIOReturnIOError;
+    restore_wptr_=false;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
+{
+    if(!attached_ || poisoned_ || !preempt_)return kIOReturnNotReady;
+    const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+    if(hw_wptr>=size_words)return kIOReturnBadArgument;
+    if(next_!=hw_wptr) {
+        if(io_.barrier(io_.cookie))return poison();
+        if(writeWptr(next_))return kIOReturnIOError;
+        restore_wptr_=false;
+        return kIOReturnSuccess;
+    }
+    uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+    if(status)return status;
+    const uint32_t used=(next_-rptr)&mask;
+    if(RingYieldWords+8>size_words-used)return kIOReturnNoResources;
+    uint32_t words[RingYieldWords]={0};
+    const uint32_t floor[4]={0,0,1,0};
+    if(packet(words,0,RingContextSwitchYield,floor,4)!=RingYieldWords)return poison();
+    for(uint32_t i=0;i<RingYieldWords;++i)ring_[(next_+i)&mask]=words[i];
+    const uint32_t end=(next_+RingYieldWords)&mask;
+    if(cache_.publish(cache_.cookie,ring_,ring_bytes_) || io_.barrier(io_.cookie))return poison();
+    if(writeWptr(end))return kIOReturnIOError;
+    next_=end;
     restore_wptr_=false;
     return kIOReturnSuccess;
 }

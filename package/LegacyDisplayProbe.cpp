@@ -545,7 +545,7 @@ extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 extern "C" void uke_wpss_probe(void) __attribute__((weak_import));
 extern "C" void uke_usb_probe(void) __attribute__((weak_import));
 extern "C" void sheng_cpufreq_probe(void) __attribute__((weak_import));
-extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
+extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
@@ -630,7 +630,7 @@ void native_legacy_display_late_probe(void) {
     if (uke_wpss_probe) uke_wpss_probe();
     if (uke_usb_probe) uke_usb_probe();
     if (sheng_cpufreq_probe) sheng_cpufreq_probe();
-    if (sheng_keyboard_probe) sheng_keyboard_probe();
+    if (uke_keyboard_probe) uke_keyboard_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,

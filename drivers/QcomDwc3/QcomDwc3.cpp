@@ -25,6 +25,7 @@
 #include <IOKit/IOWorkLoop.h>
 #ifdef QCOM_DWC3_UKE_USB2
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #endif
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
@@ -593,7 +594,18 @@ public:
         enabled = true;
         unmask();
 #ifdef QCOM_DWC3_UKE_USB2
-        printf("[usb] uke IRQ enabled intid=%u active=%u\n", kIrq, gActiveNub == this);
+        // The family re-enables the line around transfers. A line per call flooded the kernel ring: about
+        // 2.5k lines/s while a host read syslog over USB, 97% of all kernel records, pushing the boot
+        // evidence out. Off by default; log-usb-irq=1 brings it back, sampled to one line per 4096 calls.
+        static int logIrqEnabled = -1;
+        static uint32_t calls = 0;
+        if (logIrqEnabled < 0) {
+            int value = 0;
+            PE_parse_boot_argn("log-usb-irq", &value, sizeof value);
+            logIrqEnabled = value;
+        }
+        if (logIrqEnabled && ((++calls & 0xfff) == 1))
+            printf("[usb] uke IRQ enabled intid=%u active=%u\n", kIrq, gActiveNub == this);
 #endif
         return kIOReturnSuccess;
     }
@@ -820,6 +832,24 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
     uint64_t commandRing = 0;
     unsigned secondaryProgress = 0;
     OSSharedPtr<IOTimerEventSource> secondaryTimer;
+    OSSharedPtr<IOFilterInterruptEventSource> secondaryIsoSource;
+
+    static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *source) {
+        auto *host = static_cast<QcomDwc3Xhci *>(owner);
+        if (host->isInactive() || !gXhciRegs.va || host->getPowerState() != 3) return false;
+#if !defined(XNU_TARGET_OS_OSX)
+        return host->AppleUSBXHCI::isochronousFilterInterrupt(source);
+#else
+        (void)source;
+        return false;
+#endif
+    }
+
+    static void secondaryIsoAction(OSObject *owner, IOInterruptEventSource *source, int count) {
+        auto *host = static_cast<QcomDwc3Xhci *>(owner);
+        if (host->isInactive() || !gXhciRegs.va || host->getPowerState() != 3) return;
+        host->AppleUSBXHCI::isochronousInterrupt(source, count);
+    }
 
     static void secondaryTimerAction(OSObject *owner, IOTimerEventSource *timer) {
         auto *host = static_cast<QcomDwc3Xhci *>(owner);
@@ -844,7 +874,13 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         const uint32_t isoIman = isochronousReady ? isochronous[0] : 0;
         // Only the primary ring has a routed IRQ on Cliffs. Service the
         // other rings on the xHCI work-loop thread, like a native IRQ action.
-        if (isochronousReady) AppleUSBXHCI::isochronousInterrupt(nullptr, 0);
+        if (isochronousReady && secondaryIsoSource) {
+            // The original filter dequeues the isoch ring and publishes f40
+            // completion flags. The action alone observes no work. Give the
+            // filter a real source for its bounded-work reschedule requests.
+            secondaryIsoFilter(this, secondaryIsoSource.get());
+            secondaryIsoAction(this, secondaryIsoSource.get(), 0);
+        }
         if (normalReady) AppleUSBXHCI::ioInterrupt(nullptr, 0);
         const uint64_t normalAfter = normalReady ? readUkeRegisterPair(normal + 6) : 0;
         const uint64_t isoAfter = isochronousReady ? readUkeRegisterPair(isochronous + 6) : 0;
@@ -910,11 +946,19 @@ public:
     bool start(IOService *provider) override {
         if (!AppleUSBXHCI::start(provider)) return false;
         auto *loop = getWorkLoop();
+        secondaryIsoSource = OSSharedPtr<IOFilterInterruptEventSource>(
+            IOFilterInterruptEventSource::filterInterruptEventSource(
+                this, secondaryIsoAction, secondaryIsoFilter, nullptr, 2), OSNoRetain);
         secondaryTimer = OSSharedPtr<IOTimerEventSource>(IOTimerEventSource::timerEventSource(
             kIOTimerEventSourceOptionsPriorityWorkLoop, this, secondaryTimerAction), OSNoRetain);
-        if (!loop || !secondaryTimer || loop->addEventSource(secondaryTimer.get()) != kIOReturnSuccess) {
-            printf("[usb otg] xHCI secondary timer attach failed\n");
+        if (!loop || !secondaryIsoSource || !secondaryTimer ||
+            loop->addEventSource(secondaryIsoSource.get()) != kIOReturnSuccess ||
+            loop->addEventSource(secondaryTimer.get()) != kIOReturnSuccess) {
+            printf("[usb otg] xHCI secondary event sources attach failed\n");
+            if (secondaryTimer && secondaryTimer->getWorkLoop()) loop->removeEventSource(secondaryTimer.get());
+            if (secondaryIsoSource && secondaryIsoSource->getWorkLoop()) loop->removeEventSource(secondaryIsoSource.get());
             secondaryTimer.reset();
+            secondaryIsoSource.reset();
             AppleUSBXHCI::stop(provider);
             return false;
         }
@@ -928,6 +972,11 @@ public:
             secondaryTimer->cancelTimeout();
             if (auto *loop = secondaryTimer->getWorkLoop()) loop->removeEventSource(secondaryTimer.get());
             secondaryTimer.reset();
+        }
+        if (secondaryIsoSource) {
+            secondaryIsoSource->disable();
+            if (auto *loop = secondaryIsoSource->getWorkLoop()) loop->removeEventSource(secondaryIsoSource.get());
+            secondaryIsoSource.reset();
         }
         AppleUSBXHCI::stop(provider);
     }
@@ -1748,6 +1797,12 @@ extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {
     return n;
 }
 extern "C" bool qcom_ucsi_polling(void) {return gUcsi.polling != 0;}
+extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {
+    const uint32_t bytes = ucsi_request_data_host(&gUcsi, out);
+    ucsiStats();
+    return bytes;
+}
+extern "C" int qcom_ucsi_data_host(void) {return ucsi_data_host(&gUcsi);}
 // The hardware, before the classes exist: a failure leaves the system running with USB off.
 extern "C" bool qcom_dwc3_bring_up(void) {return bringUp();}
 // After the module's metaclasses are registered: publish the provider and start the controller.

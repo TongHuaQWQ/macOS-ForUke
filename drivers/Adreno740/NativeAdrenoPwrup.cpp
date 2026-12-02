@@ -9,6 +9,11 @@ size_t NativeAdrenoPwrupList::requiredBytes(const NativeAdrenoPwrupCounts &count
     return HeaderBytes+size_t(counts.ifpc+counts.preemption)*PairBytes+
         size_t(counts.dynamic)*TripletBytes;
 }
+IOReturn NativeAdrenoPwrupList::buildA7xx(int (*read)(void *,uint32_t,uint32_t *),
+    void *cookie,uint8_t *out,size_t capacity,size_t *written)
+{
+    return buildA740(read,cookie,out,capacity,written);
+}
 IOReturn NativeAdrenoPwrupList::buildA740(int (*read)(void *,uint32_t,uint32_t *),
     void *cookie,uint8_t *out,size_t capacity,size_t *written)
 {
@@ -35,9 +40,7 @@ IOReturn NativeAdrenoPwrupList::pack(const NativeAdrenoPwrupCounts &counts,
     if((counts.ifpc && (!ifpc_regs || !ifpc_values)) ||
         (counts.preemption && (!preemption_regs || !preemption_values)) ||
         (counts.dynamic && !dynamic_triplets))return kIOReturnBadArgument;
-    /* out may be mapped write-combined (kIOMapWriteCombineCache); avoid bzero/dc zva alignment faults on ARM64. */
-    volatile uint8_t *dst=out;
-    for(size_t i=0;i<needed;++i)dst[i]=0;
+    memset(out,0,needed);
     /* gpu_req/cpu_req/turn stay zero; unions carry the list lengths. */
     out[12]=static_cast<uint8_t>(counts.ifpc);
     out[13]=static_cast<uint8_t>(counts.preemption);

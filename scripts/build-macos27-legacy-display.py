@@ -394,7 +394,6 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-extern "C" void sheng_cpufreq_probe(void) {}
 '''
 if not adreno_enabled:
     support_body += '''extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) {
@@ -503,6 +502,10 @@ if adreno_enabled:
     ) for x in ('-I', str(ROOT / d)))
     compile_cpp(KITS / 'GpuPowerProbe.cpp', OUT / 'GpuPowerProbe.o', adreno_inc)
     extra_objects.append(OUT / 'GpuPowerProbe.o')
+if (KITS / 'CpuFreqProbe.cpp').is_file():
+    compile_cpp(KITS / 'CpuFreqProbe.cpp', OUT / 'CpuFreqProbe.o', ('-I', str(KITS)))
+    extra_objects.append(OUT / 'CpuFreqProbe.o')
+    print('CpuFreq(SM7675/EPSS): compiled CpuFreqProbe.cpp')
 
 # NativeHidInput (IOHIDDevice on 26C5035r) + uke SM7675 Novatek NT36532 touchscreen (GENI SPI + TouchProbe).
 hid_abi_path = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
@@ -698,11 +701,29 @@ if hid_abi_path.is_file():
                 'const uint32_t native_keyboard_firmware_size = 0u;\n'
             )
         compile_c(kb_fw_c, HID_OUT / 'KeyboardFirmware.o')
+        kb_auth_objs = []
+        if (KITS / 'UkeKeyboardAuth.cpp').is_file() and (KITS / 'KeyboardAuthFirmware.json').is_file():
+            import importlib.util as _ilu
+            kb_dev = Path(KITS).resolve().parent
+            ka_path = kb_dev / 'scripts/keyboard-auth-assets.py'
+            auth_c = HID_OUT / 'UkeKeyboardAuthFirmware.c'
+            if ka_path.is_file() and (kb_dev / '.cache/firmware/devauth/devauth.mdt').is_file():
+                _spec = _ilu.spec_from_file_location('keyboard_auth_assets', str(ka_path))
+                _ka = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_ka)
+                _info = _ka.generate(kb_dev, auth_c)
+                print(f'KeyboardAuth(QTEE/devauth): staged {_info["bytes"]} B (mdt {_info["mdt_bytes"]} B, sha256 {_info["sha256"][:16]})')
+            else:
+                auth_c.write_text('#include <stdint.h>\nconst uint32_t uke_devauth_mdt_size = 0;\nconst uint32_t uke_devauth_image_size = 0;\nconst uint8_t uke_devauth_image[1] __attribute__((section("__DATA_CONST,__const"))) = {0};\n')
+            compile_c(auth_c, HID_OUT / 'UkeKeyboardAuthFirmware.o')
+            compile_cpp(KITS / 'UkeKeyboardAuth.cpp', HID_OUT / 'UkeKeyboardAuth.o',
+                        ('-I', str(kb_remoteproc), '-I', str(KITS)))
+            kb_auth_objs = [HID_OUT / 'UkeKeyboardAuthFirmware.o', HID_OUT / 'UkeKeyboardAuth.o']
         extra_objects += [
             kb_late, HID_OUT / 'KeyboardProbe.o',
-            HID_OUT / 'Wn8030.o', HID_OUT / 'KeyboardFirmware.o',
+            HID_OUT / 'Wn8030.o', HID_OUT / 'KeyboardFirmware.o', *kb_auth_objs,
         ]
-        print(f'Keyboard(WN8030/I2C): compiled KeyboardCover, KeyboardProbe, Wn8030, firmware={len(kb_fw_bytes)} B')
+        print(f'Keyboard(WN8030/I2C): compiled KeyboardCover, KeyboardProbe, Wn8030, firmware={len(kb_fw_bytes)} B, auth={len(kb_auth_objs)} objs')
     print(f'HID+Touch: {len(hid_bindings)} IOHIDDevice bindings, vtables {hid_vtables} match {BUILD} diversities')
 
 # SM7675 ADSP + Battery + Charging + PMIC GLINK / UCSI (reads ADSP firmware from modem_a over UFS).

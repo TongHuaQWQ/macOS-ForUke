@@ -8,6 +8,7 @@
 #include <kern/clock.h>
 #include <vm/memory_types.h>
 extern "C" vm_offset_t phystokv(uint64_t pa);
+extern "C" void *secure_memset(void *, int, size_t);
 /* Whether a physical page is memory the kernel manages (and phystokv covers): its own range, and on a kernel that adopts DRAM
  * outside that range (a second bank) the adopted pages too. Device memory and memory the firmware keeps are not. */
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
@@ -100,27 +101,52 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoC
     if(!status)noteMaintenance(began,bytes);
     return status;
 }
-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
+IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,
+    size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
 {
-    if(!physical || !bytes || ((physical|bytes)&4095) || physical>UINT64_MAX-bytes || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
+    if(!spans || !count || !bytes || ((offset|bytes)&4095) || offset>SIZE_MAX-bytes ||
+        op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
         return kIOReturnBadArgument;
     const uint64_t began=mach_absolute_time();
-    /* One barrier pair per run of up to 64 pages instead of per page (an imported 3048x2032 surface is 5952 pages): preemption stays off
-     * for a bounded run, and the closing DSB on the issuing core completes every operation of that run. */
-    for(size_t offset=0;offset<bytes;) {
+    const uint64_t end=offset+bytes;
+    size_t index=0;
+    uint64_t page=0, remaining=0;
+    while(index<count || remaining) {
         disable_preemption();
         uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
         const size_t line=(size_t)4<<((ctr>>16)&15);
         if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
         __asm__ volatile("dsb sy":::"memory");
-        for(unsigned run=0;run<64 && offset<bytes;++run,offset+=4096) {
+        /* An imported BO can have one span per page. Keep a bounded run of
+         * work on the issuing CPU even when a run crosses span boundaries. */
+        unsigned budget=64;
+        IOReturn status=kIOReturnSuccess;
+        while(budget && (index<count || remaining)) {
+            --budget;
+            if(!remaining) {
+                const auto &span=spans[index++];
+                if(span.offset>=end) {index=count;break;}
+                if(!span.bytes || ((span.physical|span.offset|span.bytes)&4095) ||
+                    !span.physical || span.physical>UINT64_MAX-span.bytes ||
+                    span.offset>UINT64_MAX-span.bytes) {
+                    status=kIOReturnBadArgument;
+                    break;
+                }
+                const uint64_t first=offset>span.offset?offset:span.offset;
+                const uint64_t last=end<span.offset+span.bytes?end:span.offset+span.bytes;
+                if(first>=last)continue;
+                page=span.physical+(first-span.offset);
+                remaining=last-first;
+            }
             /* A page outside the kernel's DRAM is device memory (the firmware framebuffer the display hand-off imports): the CPU maps it
              * uncached (kIOMapInhibitCache), no cache line of it exists to maintain, and phystokv would panic on it (int-080: illegal PA
              * 0xb8000000). */
-            const uint64_t page=physical+offset;
-            if(!kernelPage(page))continue;
-            const vm_offset_t alias=phystokv(page);
-            if(!alias) {__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
+            const uint64_t physical=page;
+            page+=4096;
+            remaining-=4096;
+            if(!kernelPage(physical))continue;
+            const vm_offset_t alias=phystokv(physical);
+            if(!alias) {status=kIOReturnUnsupported;break;}
             for(uintptr_t address=alias,end=alias+4096;address<end;address+=line) {
                 if(op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
                 else if(op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
@@ -129,9 +155,15 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
         }
         __asm__ volatile("dsb sy":::"memory");
         enable_preemption();
+        if(status)return status;
     }
     noteMaintenance(began,bytes);
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    const NativeAdrenoPhysicalSpan span={0,physical,bytes};
+    return NativeAdrenoMaintainPhysicalSpans(&span,1,0,bytes,op);
 }
 /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
  * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
@@ -196,7 +228,11 @@ IOReturn NativeAdrenoPoolScrub(void *mapping,size_t bytes,bool drop_lines)
 {
     const uint64_t physical=reinterpret_cast<uintptr_t>(mapping);
     if(!physical || !bytes || ((physical|bytes)&4095))return kIOReturnBadArgument;
-    IOMemoryDescriptor *run=IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)physical,bytes,kIODirectionInOut);
+    IOAddressRange span = {physical, bytes};
+    const IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) |
+        static_cast<IOOptionBits>(kIOMemoryTypePhysical64) |
+        (static_cast<IOOptionBits>(kIOWriteCombineCache) << kIOMemoryBufferCacheShift);
+    IOMemoryDescriptor *run = IOMemoryDescriptor::withOptions(&span, 1, 0, nullptr, options, nullptr);
     if(!run)return kIOReturnNoMemory;
     IOMemoryMap *map=run->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapWriteCombineCache);
     run->release();
@@ -207,8 +243,8 @@ IOReturn NativeAdrenoPoolScrub(void *mapping,size_t bytes,bool drop_lines)
     if(!status) {
         volatile uint64_t *const mine=native_adreno_pool_scrubbing[(unsigned)cpu_number()&15];
         mine[1]=bytes;mine[0]=physical;
-        volatile uint64_t *words=static_cast<volatile uint64_t *>(address);
-        for(size_t i=0;i<bytes/sizeof(uint64_t);++i)words[i]=0;
+        // XNU store-only clearing avoids DC ZVA on the temporary mapping.
+        secure_memset(address, 0, bytes);
         __asm__ volatile("dsb sy":::"memory");
         mine[0]=0;
     }

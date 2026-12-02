@@ -114,6 +114,13 @@ static int exposed(Path &p)
 }
 int main()
 {
+    {
+        NativeAdrenoUserClient unopened;
+        const NativeAdrenoAbiBoMap map{1,0x800000,3,0,2,0};
+        NativeAdrenoAbiBoMapReply reply{};
+        CHECK(unopened.dispatch(NativeAdrenoMethodBoMap,&map,sizeof(map),
+            &reply,sizeof(reply),&ringclock)==kIOReturnNotReady);
+    }
     /* A bad IB late in a multi-buffer request is identified before submission.
      * The same client must remain usable after the caller corrects it. */
     {

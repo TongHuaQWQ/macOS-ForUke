@@ -29,12 +29,28 @@ int main() {
     for(auto &t:writers)t.join();
     for(uint64_t i=store.issued-7;i<=store.issued;++i)if(store.read(i,&row))assert(row.value[1]==~row.value[0]);
     gpuTraceInit();gpuTraceEvent(GpuTraceBuild,0,1234);
+    gpuTraceEvent(GpuTraceSubmitRejected,7,9,30,0x1234,5,6,7,8,9,10);
+    gpuTraceEvent(GpuTraceSubmitRejected,7,9,31,0x1234,5,6,7,8,9,10);
     for(unsigned i=0;i<NativeGpuTraceCapacity+10;++i)gpuTraceEvent(GpuTraceSubmit,7,i);
     std::vector<uint8_t> output(32+(NativeGpuTraceCapacity+NativeGpuTraceMetadata)*120);
     unsigned bytes=native_gpu_trace_snapshot(output.data(),output.size());assert(bytes>32);
     auto *head=(NativeGpuTraceHeader *)output.data();auto *rows=(NativeGpuTraceRecord *)(head+1);
     bool build=false;for(unsigned i=0;i<head->count;++i)build|=rows[i].event==GpuTraceBuild && rows[i].value[0]==1234;
     assert(build);
+    unsigned rejected=0;
+    for(unsigned i=0;i<head->count;++i) {
+        if(rows[i].event!=GpuTraceSubmitRejected)continue;
+        assert(rows[i].pid==7 && rows[i].value[0]==9 && rows[i].value[8]==10);
+        if(rows[i].value[1]==30)rejected|=1;
+        if(rows[i].value[1]==31)rejected|=2;
+    }
+    assert(rejected==3);
+    uint64_t cursor=0,lost=0;NativeGpuTraceRecord recent[7]{};
+    unsigned recentBytes=native_gpu_trace_since(&cursor,recent,sizeof recent,&lost);
+    assert(recentBytes==sizeof recent && lost>0 && cursor==recent[6].sequence);
+    const uint64_t retainedCursor=cursor;
+    recentBytes=native_gpu_trace_since(&cursor,recent,sizeof recent,&lost);
+    assert(recentBytes==sizeof recent && cursor>retainedCursor);
     auto issued=gpuTrace.issued;
     uint64_t noise[3]={123,53,0};
     for(uint32_t event:{12u,13u,14u,15u,38u,39u,43u,61u,62u,64u,68u})native_gpu_trace_record(event,61,noise,3);
@@ -43,6 +59,17 @@ int main() {
     /* The render server's GMEM swap trace: Turnip passes, transfers and attachments. */
     for(uint32_t event:{36u,37u,44u})native_gpu_trace_record(event,61,noise,3);
     assert(gpuTrace.issued==issued+4);
+    uint64_t shader[12]={7,1,2,3,4,5,6,7,8,9,10,31};
+    native_gpu_trace_record(GpuTracePerfShaderWaits,0,shader,11);
+    assert(gpuTrace.issued==issued+4);
+    shader[11]=30;native_gpu_trace_record(GpuTracePerfShaderWaits,0,shader,12);
+    assert(gpuTrace.issued==issued+4);
+    shader[11]=31;native_gpu_trace_record(GpuTracePerfShaderWaits,0,shader,12);
+    assert(gpuTrace.issued==issued+5);
+    shader[11]=NativeGpuShaderBrPlan;native_gpu_trace_record(GpuTracePerfShaderWaits,0,shader,12);
+    assert(gpuTrace.issued==issued+6);
+    shader[11]=NativeGpuShaderBrPlan2;native_gpu_trace_record(GpuTracePerfShaderWaits,0,shader,12);
+    assert(gpuTrace.issued==issued+7);
     NativeGpuLatencyWaits waits;uint64_t omitted=0;
     assert(waits.keep(1,0,55,3,99,omitted));
     for(unsigned i=2;i<100001;++i)assert(!waits.keep(i,0,55,3,99,omitted));

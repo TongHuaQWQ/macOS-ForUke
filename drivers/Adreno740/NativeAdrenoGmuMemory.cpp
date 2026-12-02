@@ -26,19 +26,13 @@ IOReturn NativeAdrenoGmuAllocator::allocate(const NativeAdrenoGmuSizes &sizes,un
         {&debug_,sizes.debug,&layout_.debug_iova,GmuDebugIova},
         {&log_,sizes.log,&layout_.log_iova,GmuUncachedBase+sizes.dummy},
         {&hfi_,sizes.hfi,&layout_.hfi_iova,GmuUncachedBase+sizes.dummy+sizes.log}};
-    uint64_t cursor=UINT64_C(0xC8000000);
-    const uint64_t poolEnd=cursor+UINT64_C(0x1600000);
     for(const Selection &selection:selections) {
-        if(selection.bytes>poolEnd-cursor) {
-            (void)releaseAll();
-            return kIOReturnNoMemory;
-        }
-        const IOReturn status=selection.memory->adopt(cursor,static_cast<size_t>(selection.bytes),address_bits);
+        const IOReturn status=selection.memory->allocate(static_cast<size_t>(selection.bytes),
+            address_bits,true,static_cast<size_t>(selection.bytes));
         if(status) {
             (void)releaseAll();
             return status;
         }
-        cursor+=selection.bytes;
         *selection.iova=selection.at;
     }
     layout_.end_iova=GmuDebugIova+sizes.debug;

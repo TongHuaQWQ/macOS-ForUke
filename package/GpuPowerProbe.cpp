@@ -929,7 +929,7 @@ NativeAdrenoTimer gTimer;
 // (0x43030b00, 1.5 MiB), UBWC 4.0 / swizzle levels 2+3 / bank bit 16 / macrotile from the sm7675 UBWC data, the
 // GMEM window and trap base from the values hw_init programs above. The VA window keeps clear of the kernel buffers
 // (below 0x302000+) and the GMEM window (0x1000000..0x117ffff) and ends at the 2 GiB aperture.
-NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43030b00u, 0x180000u, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart31,
+NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x43030b00u, 0x180000u, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart,
                                          0x70000000ull, 16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
 int timerRead(void *, uint32_t reg, uint32_t *value) {*value = gpuRd(reg); return 0;}
 const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
@@ -1196,8 +1196,8 @@ void publishAndWrapperTest(bool rounds) {
         gDeviceInfo.va_start = GpuClientVaStart;
         gDeviceInfo.va_size = (1ull << ias) - GpuClientVaStart;
     } else if (ias >= 31 && ias <= 32) {
-        gDeviceInfo.va_start = GpuClientVaStart31;
-        gDeviceInfo.va_size = (1ull << ias) - GpuClientVaStart31;
+        gDeviceInfo.va_start = GpuClientVaStart;
+        gDeviceInfo.va_size = (1ull << ias) - GpuClientVaStart;
     }
     const IOReturn published = native_adreno_publish(vm, &gSubmit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
     IOService *svc = published ? nullptr : native_adreno_published_service();
@@ -1602,6 +1602,10 @@ void startHeartbeatThread() {
 }
 extern "C" uint32_t native_gpu_revote_now(void);
 extern "C" void sheng_cpufreq_probe(void);
+extern "C" void sheng_cpufreq_poll(void) __attribute__((weak_import));
+extern "C" char native_cpufreq_row[120] __attribute__((weak_import));
+extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 
 // The GPU clock, for the record: the compositor's frame time has never been compared against the frequency the GX domain
 // actually runs at. GPUCC holds PLL0 (the GFX3D source), PLL1 (the GMU source) and the GFX3D/GMU/HUB root clock generators;
@@ -1626,7 +1630,20 @@ void heartbeat() {
     for (unsigned t = 0;; t += 2) {
         // The CPU levels and the perf vote: both are one-shot at bring-up, and the boot-time record of the former can leave
         // the msgbuf tail before the first userdata record is written.
-        if (!(t % 30)) sheng_cpufreq_probe();
+        if (!(t % 30)) {
+            sheng_cpufreq_probe();
+            if (sheng_cpufreq_poll) sheng_cpufreq_poll();
+            if (&native_cpufreq_row && native_cpufreq_row[0])
+                IOLog("UKE CPUFREQ: %s\n", native_cpufreq_row);
+            if (&native_ufs_dpu_state || &native_legacy_direct)
+                IOLog("UKE DPU: smmu=%x flips=%u maps=%u fail=%u slow=%u maxus=%u\n",
+                      &native_ufs_dpu_state ? native_ufs_dpu_state : 0u,
+                      &native_legacy_direct ? native_legacy_direct[0] : 0u,
+                      &native_legacy_direct ? native_legacy_direct[1] : 0u,
+                      &native_legacy_direct ? native_legacy_direct[2] : 0u,
+                      &native_legacy_direct ? native_legacy_direct[3] : 0u,
+                      &native_legacy_direct ? native_legacy_direct[4] : 0u);
+        }
         if (!(t % 30)) logGpuClock();
         if (t && !(t % 10)) {
             const uint32_t again = native_gpu_revote_now();

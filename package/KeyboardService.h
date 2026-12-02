@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Scheduling policy for the WN8030 worker. Millisecond deadlines and injected I/O keep error recovery testable without hardware.
-#ifndef SHENG_KEYBOARD_SERVICE_H
-#define SHENG_KEYBOARD_SERVICE_H
+// WN8030 recovery requires an IRQ-backed read failure. Background reads and
+// output requests have independent deadlines; a busy LED cannot stall input.
+#ifndef UKE_KEYBOARD_SERVICE_H
+#define UKE_KEYBOARD_SERVICE_H
 #include <stdint.h>
 
 struct KeyboardService {
-    static constexpr uint32_t keepaliveMs = 12000, retryMs = 100, drainBudget = 16;
-    uint32_t seen = 0, readFailures = 0, controlFailures = 0, recoveryTries = 0;
-    uint64_t keepalive = 0, retryDue = 0, recoveryDue = 0;
+    static constexpr uint32_t followupPowerMs = 12000, pollMs = 12000, retryMs = 100, drainBudget = 16;
+    uint32_t seen = 0, readFailures = 0, recoveryTries = 0;
+    uint64_t powerDue = UINT64_MAX, pollDue = UINT64_MAX, readDue = 0, outputDue = 0, recoveryDue = 0;
     bool statePending = false, recovering = false;
 
     template <typename IO> void step(IO &io) {
@@ -19,49 +20,71 @@ struct KeyboardService {
                 return;
             }
             recovering = false;
-            recoveryTries = readFailures = controlFailures = 0;
-            retryDue = 0;
+            recoveryTries = readFailures = 0;
+            readDue = outputDue = 0;
+            pollDue = io.now();
             statePending = io.attached();
-            keepalive = io.now();
         }
-        if (retryDue && io.now() < retryDue) return;
-        retryDue = 0;
-        // A failed read keeps its edge pending. A bounded batch lets the caller service hall and LED changes under load.
-        for (unsigned n = 0; n < drainBudget && seen != io.irqs(); ++n) {
-            if (!io.read()) {++readFailures; retryDue = io.now() + retryMs; break;}
-            io.consumed(++seen);
-            readFailures = 0;
-        }
-        if (!retryDue && io.now() >= keepalive) {
-            if (!io.attached() || io.power()) {
-                controlFailures = 0;
-                keepalive = io.now() + keepaliveMs;
-                // Poll once per health interval as insurance against a missed rising edge, including an attach at boot.
-                if (seen == io.irqs()) {
-                    if (!io.read()) {++readFailures; retryDue = keepalive = io.now() + retryMs;}
-                    else readFailures = 0;
+
+        if (io.now() >= readDue) {
+            for (unsigned n = 0; n < drainBudget && seen != io.irqs(); ++n) {
+                // The Uke line is idle-high; only captured rising edges are
+                // report notifications. A high raw level is not FIFO occupancy.
+                const uint32_t announced = io.irqs();
+                const int result = io.read();
+                if (result == 0) {
+                    // MCU ready may lag FIFO empty. Consume stale edges and
+                    // back off without treating a successful empty read as a
+                    // broken bus, or restarting healthy controller firmware.
+                    seen = announced;
+                    io.consumed(seen);
+                    readFailures = 0;
+                    readDue = io.now() + retryMs;
+                    break;
                 }
-            } else {
-                if (++controlFailures == 1) {io.release(); io.wake(); statePending = io.attached();}
-                retryDue = keepalive = io.now() + retryMs;
+                if (result < 0) {
+                    readDue = io.now() + retryMs;
+                    if (++readFailures >= 3) {
+                        io.release();
+                        recovering = true;
+                        recoveryDue = io.now() + 1000;
+                        return;
+                    }
+                    break;
+                }
+                seen = announced;
+                io.consumed(seen);
+                readFailures = 0;
+                if (n + 1 == drainBudget && seen != io.irqs())
+                    readDue = io.now() + 1; // bounded drain; yield before the next batch
             }
         }
-        if (!retryDue && statePending) {
-            if (io.apply()) {statePending = false; controlFailures = 0;}
-            else {++controlFailures; retryDue = io.now() + retryMs;}
+        // The accessory has its own idle timer. Keep the upstream 12-second
+        // power vote independent of FIFO polling and output retries.
+        if (io.now() >= powerDue) {
+            powerDue = io.attached() ? io.now() + followupPowerMs : UINT64_MAX;
+            if (io.attached()) io.power();
         }
-        if (readFailures >= 3 || controlFailures >= 3) {
-            io.release();
-            recovering = true;
-            recoveryDue = io.now() + 1000;
+        if (statePending && io.now() >= outputDue) {
+            if (io.apply()) {
+                statePending = false;
+                outputDue = 0;
+            } else {
+                outputDue = io.now() + retryMs;
+            }
+        }
+        if (io.now() >= pollDue) {
+            if (seen == io.irqs()) io.read(); // an empty FIFO may refuse the read
+            pollDue = io.now() + pollMs;
         }
     }
 
     uint64_t deadline(uint64_t now, uint32_t irqs) const {
         if (recovering) return recoveryDue;
-        if (retryDue) return retryDue;
-        if (seen != irqs || statePending) return now;
-        return keepalive;
+        uint64_t due = pollDue < powerDue ? pollDue : powerDue;
+        if (statePending && outputDue < due) due = outputDue;
+        if (seen != irqs && readDue < due) due = readDue;
+        return due <= now ? now : due;
     }
 };
 #endif

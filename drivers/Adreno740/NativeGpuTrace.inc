@@ -14,7 +14,7 @@ static void gpuTraceInit()
 {
     unsigned enabled=0;
     PE_parse_boot_argn("gpu-trace",&enabled,sizeof(enabled));
-    if(enabled!=1)return;
+    if(enabled!=1 && enabled!=2)return;
     gpuTrace.slots=static_cast<NativeGpuTraceSlot *>(IOMallocZero(sizeof(NativeGpuTraceSlot)*NativeGpuTraceCapacity));
     if(!gpuTrace.slots)return;
     gpuTrace.capacity=NativeGpuTraceCapacity;
@@ -32,7 +32,8 @@ extern "C" void native_gpu_trace_record(uint32_t event,uint32_t pid,const uint64
     if(event==22 && count>=9 && !gpuLatencyWaits.keep(record.us,pid,record.value[0],(uint32_t)record.value[1],record.value[2],record.value[9]))return;
     record.sequence=gpuTrace.push(record);
     if(event==GpuTraceThread && count>=2)gpuThreadTargets.record(pid,(uint32_t)record.value[1],record.value[0]);
-    const bool meta=event<=3 || event==GpuTraceThread || event==GpuTraceProblem || event==GpuTraceRecovery || event==GpuTraceSubmitRejected;
+    const bool distinct_values=event==GpuTraceProblem || event==GpuTraceSubmitRejected;
+    const bool meta=event<=3 || event==GpuTraceThread || event==GpuTraceRecovery || distinct_values;
     uint32_t free=0;
     if(meta && gpuMetadata && __atomic_compare_exchange_n(&gpuMetadataBusy,&free,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
         unsigned pick=NativeGpuTraceMetadata;
@@ -40,7 +41,7 @@ extern "C" void native_gpu_trace_record(uint32_t event,uint32_t pid,const uint64
             auto &m=gpuMetadata[i];
             if(!m.event && pick==NativeGpuTraceMetadata)pick=i;
             if(m.event==event && m.pid==pid && (event!=GpuTraceThread || m.value[0]==record.value[0]) &&
-               ((event!=GpuTraceProblem && event!=GpuTraceSubmitRejected) || !memcmp(m.value,record.value,sizeof m.value))){pick=i;break;}
+               (!distinct_values || !memcmp(m.value,record.value,sizeof m.value))){pick=i;break;}
         }
         if(pick<NativeGpuTraceMetadata)gpuMetadata[pick]=record;
         else __atomic_add_fetch(&gpuTrace.dropped,1,__ATOMIC_RELAXED);
@@ -68,4 +69,20 @@ extern "C" uint32_t native_gpu_trace_snapshot(void *out,uint32_t bytes)
     for(uint64_t n=first;n<=header->issued;++n)
         if(gpuTrace.read(n,records+header->count))++header->count;
     return sizeof(*header)+header->count*sizeof(*records);
+}
+extern "C" uint32_t native_gpu_trace_since(uint64_t *cursor,void *out,uint32_t bytes,uint64_t *lost)
+{
+    if(!native_gpu_trace_enabled() || !cursor || !out || !lost || bytes<sizeof(NativeGpuTraceRecord))return 0;
+    auto *rows=static_cast<NativeGpuTraceRecord *>(out);
+    const uint32_t room=bytes/sizeof(*rows);
+    const uint64_t end=__atomic_load_n(&gpuTrace.issued,__ATOMIC_ACQUIRE);
+    const uint64_t oldest=end>gpuTrace.capacity?end-gpuTrace.capacity+1:1;
+    uint64_t first=*cursor+1;
+    if(first<oldest){*lost+=oldest-first;first=oldest;}
+    uint32_t count=0;
+    for(uint64_t seq=first;seq<=end && count<room;++seq) {
+        if(gpuTrace.read(seq,&rows[count]))++count;else ++*lost;
+        *cursor=seq;
+    }
+    return count*sizeof(*rows);
 }

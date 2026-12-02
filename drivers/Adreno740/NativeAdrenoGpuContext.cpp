@@ -5,19 +5,24 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/task.h>
 #include "AdrenoPM4.h"
+#include "NativeAdrenoProfile.h"
 
 static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova,
     GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};
-static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
+static size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
     GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuPageBytes,GpuPageBytes,GpuRingBytes,GpuPageBytes};
+extern "C" void NativeAdrenoGpuContextSetChip(uint32_t chip) {
+    const auto *profile=NativeAdrenoProfileTable::find(chip);
+    if(profile)kBytes[5]=kBytes[6]=profile->preempt_record_bytes;
+}
 IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,unsigned asid,const unsigned slots[2],
     const uint16_t sids[2],void (*progress)(uint32_t),NativeAdrenoGmuContextReport *report)
 {
     if(!report)return kIOReturnBadArgument;
     *report={};
     if(used_)return kIOReturnBusy;
-    if(!io || !slots || !sids || bank>63 || !asid || asid>0xffff || slots[0]>127 || slots[1]>127 ||
-        slots[0]==slots[1])return kIOReturnBadArgument;
+    if(!io || !slots || !sids || bank>63 || !asid || asid>0xffff || slots[0]>127 ||
+        (sids[1]!=UINT16_MAX && (slots[1]>127 || slots[0]==slots[1])))return kIOReturnBadArgument;
     used_=true;kernel_asid_=asid;
     IOReturn status=kIOReturnSuccess;
     auto step=[&](Step s) {report->step=s;if(progress)progress(s);};
@@ -32,15 +37,8 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         /* Stage-1 input size: smmu->va_size from ID2.UBS (arm_smmu_init_domain_context: ias = smmu->va_size for AArch64 stage 1). */
         input_bits_=NativeAdrenoSmmuInputBits(report->id2);
     }
-    uint64_t poolCursor=UINT64_C(0xC9600000);
-    const uint64_t poolEnd=poolCursor+UINT64_C(0x800000);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
-        if(kBytes[i]<=poolEnd-poolCursor) {
-            status=buffers_[i].adopt(poolCursor,kBytes[i],report->output_bits);
-            poolCursor+=kBytes[i];
-        } else {
-            status=kIOReturnNoMemory;
-        }
+        status=buffers_[i].allocate(kBytes[i],report->output_bits,true,kBytes[i]);
         /* The CPU's users of these buffers keep the GPU's view current themselves (a non-cacheable view, as the header asks, or a clean
          * after each store through the kernel's mapping, as probeBuffer does), so no table that maps them and no submission cleans
          * them. Every process table maps all of them: cleaning their 8548 KiB at each submission was 351 of a submission's 579 us
@@ -65,8 +63,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     if(!status) {
         step(Attach);
         const ArmSmmu4KStream routes[2]={{slots[0],sids[0]},{slots[1],sids[1]}};
-        const size_t route_count=(sids[1]==0xffffu)?1:2;
-        status=smmu_.attach(routes,route_count);
+        /* UINT16_MAX denotes an absent second board route. Hardware rings and
+         * process address spaces do not depend on the number of input SIDs. */
+        status=smmu_.attach(routes,sids[1]==UINT16_MAX?1u:2u);
         const ArmSmmu4KStreamResult *s=smmu_.streamResult();
         report->route_status=smmu_.attachStatus();
         report->route_phase=s->phase;report->route_writes=s->writes;report->routes_verified=s->streams_verified;

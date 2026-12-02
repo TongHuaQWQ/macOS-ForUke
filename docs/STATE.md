@@ -4,26 +4,16 @@
 
 ## 0. 现在在哪（每次会话先看这 30 行）
 
-> 更新时间 **2026-11-22 16:5x**。USB 线的最新一轮是 usb16（§105）；USB 的完整交接另见
-> `work/analysis/2026-11-22-usb-handoff.md`（含 12 个坑与判读速查）。
+> 更新时间 **2026-12-03 01:55**。最新真机全绿实证版本为 **`bt181b`**（`vendor_boot_round-bt181b-metal-dpu2-kbauth-usb.img`，SHA256 `2492cf5cd5c6e726`）。
 
 | 项 | 值 |
 |---|---|
-| 目标 | Xiaomi Pad 7（uke / SM7675 "Cliffs"）跑 macOS 27.3（26C5035r，profile `macos-27.3-uke`），4 KiB 页 + arm64e/PAC 自建 XNU |
-| **当前卡点** | 主线仍是**根卷挂载**（`Failed to mount root device … IOKitBSDInit.cpp:1001`）：`native-ufs-root=1` + 26C5035r 的三份签名 policy，表以 `<window>.vroot` 数据对象落在 userdata 镜像里（§95）。**USB 侧已推到苹果栈发布完成**（§104/§105），但要连上设备需要 userland 的 configd，因此同样卡在根挂载 |
-| USB 已证 | 九阶段 bring-up 全绿（§101）；`AppleUSBXDCI` 一次装载成功、nub 发布、`QcomDwc3Xdci::start()` 成功、苹果 `IOUSBDeviceController` 在跑并读到机型（§102/§105）；`GCTL.SOFTCONN=0`、`DSTS.USBLNKST=4`（未连接） |
-| 刚修掉的 | §104 **绑定方法的 trampoline 二次重定位**（`b <绝对地址>` 被段再搬 `0x4610000`）→ 改为经字面量 `adrp/ldr/br`；§103a **archive 不得新增 section**、不得实例化抽象苹果类；§105 删掉 reporter 第 3 拍的自杀 panic |
-| 当前分支 | `usb-on-macos`（`3d5a790` 之后），核心 `TongHuaQWQ/UniXNU@macos` = `8a933afb` |
-| 命令行 | **983 / 1000 字节**：`usb=4 usb-rails=0 usb-conn=1 native-ufs-root=1 sheng-log=1 pmgr=2 …` |
-| 镜像索引 | `work/flash/INDEX.md`；最新 `boot-round-usb16.img` + `vendor_boot_round-usb16.img`（`d4fb211babdb7aac…`）|
-| 出镜像 | `python3 work/round.py <RUN_ID> --name <round> --core work/push/UniXNU --device work/push/uke-main-merge --profile macos-27.3-uke`（★ 三个参数缺一不可，漏了会拷陈旧镜像）|
-| 触发构建 | 把 `usb-on-macos` 推到 `refs/heads/ci-<轮次>-<主题>`；**一次只推一个** |
-| **参考实现**（别手搓）| `work/analysis/refs/unixnu-qcomdwc3/`（sheng 的 SM8550，上游）、`refs/allenwdk-uke/`（同设备 iPadOS 移植）、`refs/macos-uke/`、`refs/uke-extracts/senemos/`（同设备 Linux 补丁集）、`work/analysis/ref/dt/live.dts`（本机运行时 DT）|
-| 下一轮验收 | ① 面板 `UKE usb: root blockstorage=N media=N ufs=N` 的 N（0 = 存储没发布块设备；≥1 = 挂载/策略那一段）；② beat 行 `pwron=`（family 有没有给核心上过电）+ `dsts` 是否离开 `USBLNKST=4`；③ 宿主 `dmesg` 是否从 `-32` 变成真正的枚举 |
-| 组件自检 | `python3 scripts/build-qcom-dwc3.py --check-headers`（纯 Python，267+ 槽重推 PAC diversity）；`bash package/qcom-usb-debug/scripts/check-component.sh` |
-| 核心契约 | `python3 scripts/check-core-contract.py --core ../UniXNU` |
-| 设备操作铁律 | **不要长按断电**（DRAM 里的诊断全丢）；要在 TWRP 里读日志 |
-| CI 铁律 | `ci-*` 分支一推就构建（~35 分钟）；**同一时间只推一个**，推新分支会顶掉在跑的那次 |
+| 目标 | Xiaomi Pad 7（`uke` / SM7675 "Cliffs" / Adreno 732, 8 GB RAM）跑 **macOS 27.3（`26C5035r`，profile `macos-27.3-uke`）**，本地 Linux 交叉 LTO 自建 4 KiB arm64e/PAC XNU |
+| **当前实证里程碑（`bt181b` 全绿）** | 完整 macOS 27.3 图形桌面 + **`UniXNU/AdrenoMetal@bfb49d4e`**（PR `#77`/`#78`/`#79`/`#84`：M6.2–M6.5 内存治理 + compositor 交互调度 QoS + 死锁修复 + Terminal 正常渲染）+ **`Allenwdk/Adreno735@712b83d4`**（`sheng-gpu-owned-coherent=1` + 精确 scanout producer fence）+ **`Allenwdk/GopFramebuffer@1f32c5f` MDP 硬件零拷贝直出扫描**（`dpu-scanout=2`，实测 `smmu=80000002 flips=4755 maps=3 fail=0 slow=0 maxus=10025`）+ **SM7675 全核/L3 动态调频**（`cpufreq=4`，`A520@1900 / A720@2611 / X4 1651↔2803 / L3@1593 MHz`）+ 原生多点触控 + WCN6750 Wi-Fi + 免密 root SSH + ADSP 电量/充电（`-2831 mA`）+ `userdata` 尾部 32 MiB 持久日志 |
+| 键盘套 & USB（已编译校验） | 键盘套同步 `225c698`（唤醒极性/边沿 FIFO）+ `a7bb927`（原厂 QTEE `devauth` TA 认证，`__ZTV18ShengKeyboardCover` 74 槽 PAC 校验通过，待硬件到货实测）；USB 同步 `Allenwdk/QcomDwc3@7eb6ccf`（296 绑定通过，默认 `usb=0` 待下一轮开启 `usb=1` 实测） |
+| 当前分支 | `bluetooth-on-macos`；`gpuaddon` 云端构建走 `.github/workflows/build-macos27-gpu-addon.yml`（`macos-15` + `UniXNU/UniXNU@13774047` + `UniXNU/AdrenoMetal@bfb49d4e`） |
+| 关键踩坑记录 | ① `org.unixnu.wifi.supplicant.plist` 不可禁用，否则 Wi-Fi 扫不出热点（`bt177`→`bt178` 实证）；② `kernel.macho.trustcache` 必须严格写 **v2（24 B/条）**，否则被 `DarwinBoot` `ValidTrustCaches` 拒收卡菜单（`bt181`→`bt181b` 实证）；③ `Allenwdk/AdrenoMetal@68c292a5` 依赖未公开的 `metal2vulkan@28b527f3`，公网 CI 应配对 `UniXNU/UniXNU@13774047` + `UniXNU/AdrenoMetal@bfb49d4e` |
+| 下一步 | ① 开启 `usb=1` 实测 `QcomDwc3@7eb6ccf` USB Host/外设；② 移植 `UniXNU-sheng` `ShengChargeAuth` 快充与 `Allenwdk/UniXNU-uke` SSC 传感器 / 手写笔 BLE；③ 键盘套到货后实机验证 QTEE `devauth` 认证 |
 
 **两条已经付过代价的教训**
 

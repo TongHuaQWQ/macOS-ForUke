@@ -9,14 +9,14 @@ static void zero(uint8_t *p, uint32_t n) {for (uint32_t i = 0; i < n; ++i) p[i] 
 /* A 12-bit two's complement value. */
 static int16_t sext12(uint32_t v) {v &= 0xfffu; return (int16_t)(v & 0x800u ? (int32_t)v - 0x1000 : (int32_t)v);}
 
-uint8_t wn8030_sum8(const uint8_t *bytes, uint32_t length)
+static uint8_t wn8030_sum8(const uint8_t *bytes, uint32_t length)
 {
     uint8_t sum = 0;
     for (uint32_t i = 0; i < length; ++i) sum = (uint8_t)(sum + bytes[i]);
     return sum;
 }
 
-uint32_t wn8030_sum32(const uint8_t *bytes, uint32_t length)
+static uint32_t wn8030_sum32(const uint8_t *bytes, uint32_t length)
 {
     uint32_t sum = 0;
     for (uint32_t i = 0; i < length; i += 4) {
@@ -31,13 +31,35 @@ uint32_t wn8030_control(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command, 
 {
     if (length > WN8030_COMMAND_BYTES - 9u || (length && !payload)) return 0;
     uint8_t *f = out + 1;
-    out[0] = WN8030_REG_WRITE;
+    out[0] = WN8030_REG_READ;
     zero(f, WN8030_COMMAND_BYTES);
     f[0] = 0x32; f[2] = 0x4e; f[3] = 0x31; f[4] = 0x80; f[5] = 0x38;
     f[6] = command; f[7] = length;
     for (uint32_t i = 0; i < length; ++i) f[8 + i] = payload[i];
     f[8 + length] = wn8030_sum8(f + 2, 6u + length);
     return 1 + WN8030_COMMAND_BYTES;
+}
+
+uint32_t wn8030_version_command(uint8_t out[1 + WN8030_COMMAND_BYTES])
+{
+    /* MCU-directed query, distinct from commands forwarded to the cover. */
+    static const uint8_t header[] = {WN8030_REG_READ, 0x32, 0, 0x4f, 0x30, 0x80, 0x18, 0x01, 0};
+    zero(out, 1 + WN8030_COMMAND_BYTES);
+    for (unsigned i = 0; i < sizeof header; ++i) out[i] = header[i];
+    out[sizeof header] = wn8030_sum8(out + 3, sizeof header - 3);
+    return 1 + WN8030_COMMAND_BYTES;
+}
+
+uint32_t wn8030_auth_command(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command,
+                             const uint8_t *payload, uint8_t length)
+{
+    if (!((command == 0x31 && length == 6) || (command == 0x32 && length == 20) ||
+          (command == 0x33 && length == 16))) return 0;
+    const uint32_t n = wn8030_control(out, command, payload, length);
+    if (!n) return 0;
+    out[3] = 0x4f; /* Auth route, not the 0x4e controller-setting route. */
+    out[9 + length] = wn8030_sum8(out + 3, 6u + length);
+    return n;
 }
 
 int wn8030_image_check(const uint8_t *image, uint32_t size, uint32_t *code_size)
@@ -47,7 +69,7 @@ int wn8030_image_check(const uint8_t *image, uint32_t size, uint32_t *code_size)
     const uint8_t *h = image + WN8030_IMAGE_HEADER;
     for (unsigned i = 0; i < sizeof magic; ++i) if (h[i] != (uint8_t)magic[i]) return -2;
     const uint32_t code = le32(h + 48);
-    if (!code || code > size - WN8030_IMAGE_CODE) return -3;
+    if (!code || code > 0x10000u || code > size - WN8030_IMAGE_CODE) return -3;
     uint32_t sum = 0;
     for (uint32_t i = 0; i < code; ++i) sum += image[WN8030_IMAGE_CODE + i];
     if (sum != le32(h + 52)) return -4;
@@ -91,196 +113,134 @@ uint32_t wn8030_data_command(uint8_t out[1 + WN8030_DATA_COMMAND_BYTES], const u
     return 1 + WN8030_DATA_COMMAND_BYTES;
 }
 
-int wn8030_parse(const uint8_t frame[WN8030_FRAME_BYTES], Wn8030Frame *out)
+static int vendor_report(const uint8_t *report, unsigned length, Wn8030Frame *out)
 {
-    zero((uint8_t *)out, sizeof *out);
-    out->attached = -1;
-    if (frame[0] != 0x57 || !frame[2]) return out->kind = Wn8030Invalid;
-    out->report = frame + 3;
-    switch (frame[3]) {
-    case WN8030_KEYBOARD_ID: out->length = WN8030_KEYBOARD_REPORT; return out->kind = Wn8030Keyboard;
-    case WN8030_CONSUMER_ID: out->length = WN8030_CONSUMER_REPORT; return out->kind = Wn8030Consumer;
-    case WN8030_TOUCHPAD_ID: out->length = WN8030_TOUCHPAD_REPORT; return out->kind = Wn8030Touchpad;
-    case 0x22: case 0x23: case 0x24: break;
-    default: out->report = 0; return out->kind = Wn8030Other;
-    }
-    out->report = 0;
-    if (frame[5] != 0x38 || frame[6] != 0x80) return out->kind = Wn8030Other;
-    switch (frame[7]) {
+    if (length < 12 || report[2] != 0x38 || report[3] != 0x80) return Wn8030Other;
+    switch (report[4]) {
+    case WN8030_MSG_KEYBOARD_SLEEP:
+        if (report[5] != 1) return Wn8030Other;
+        out->value = report[6];
+        return Wn8030KeyboardSleep;
+    case WN8030_CMD_BACKLIGHT:
+        if (report[5] != 1 || report[6] > WN8030_BACKLIGHT_MAX) return Wn8030Other;
+        out->value = report[6];
+        return Wn8030BacklightLevel;
+    case WN8030_MSG_COMMAND_RESULT:
+        if (report[5] != WN8030_CMD_BACKLIGHT) return Wn8030Other;
+        out->value = report[7];
+        return Wn8030BacklightResult;
     case 0x64:
-        if (frame[8] != 0x06) return out->kind = Wn8030Other;
-        /* 12-bit samples left-aligned in little-endian 16-bit words; the cover's y and z point the other way than the tablet's. */
-        out->x = sext12((uint32_t)frame[10] << 4 | frame[9] >> 4);
-        out->y = (int16_t)-sext12((uint32_t)frame[12] << 4 | frame[11] >> 4);
-        out->z = (int16_t)-sext12((uint32_t)frame[14] << 4 | frame[13] >> 4);
-        return out->kind = Wn8030Accel;
+        if (report[5] != 6) return Wn8030Other;
+        /* Left-aligned signed 12-bit values, rotated into the tablet axes. */
+        out->x = sext12((uint32_t)report[7] << 4 | report[6] >> 4);
+        out->y = (int16_t)-sext12((uint32_t)report[9] << 4 | report[8] >> 4);
+        out->z = (int16_t)-sext12((uint32_t)report[11] << 4 | report[10] >> 4);
+        return Wn8030Accel;
     case 0xa2:
-        out->attached = (frame[12] & 3) == 3 ? 1 : (frame[12] & 3) == 0 ? 0 : -1;
-        return out->kind = Wn8030Attach;
-    case 0x24: return out->kind = Wn8030AuthRequest;
-    case 0x31: return out->kind = Wn8030AuthInit;
-    case 0x32: return out->kind = Wn8030AuthChallenge;
-    default: return out->kind = Wn8030Other;
+        if (!(report[9] & 1u)) out->attached = 0;
+        else if (report[9] & 2u) out->attached = 1;
+        return Wn8030Attach;
+    case 0x24: return Wn8030AuthRequest;
+    case 0x31: return length >= 24 ? Wn8030AuthInit : Wn8030Other;
+    case 0x32: return length >= 38 ? Wn8030AuthChallenge : Wn8030Other;
+    default: return Wn8030Other;
     }
 }
 
-void wn8030_release_reports(uint8_t keyboard[WN8030_KEYBOARD_REPORT], uint8_t consumer[WN8030_CONSUMER_REPORT],
-                            uint8_t touchpad[WN8030_TOUCHPAD_REPORT])
+int wn8030_next(const uint8_t frame[WN8030_FRAME_BYTES], unsigned *cursor, Wn8030Frame *out)
 {
-    zero(keyboard, WN8030_KEYBOARD_REPORT); keyboard[0] = WN8030_KEYBOARD_ID;
-    zero(consumer, WN8030_CONSUMER_REPORT); consumer[0] = WN8030_CONSUMER_ID;
-    zero(touchpad, WN8030_TOUCHPAD_REPORT); touchpad[0] = WN8030_TOUCHPAD_ID;
+    *out = (Wn8030Frame){.attached = -1};
+    if ((frame[0] & 0x7fu) != 0x57 || !frame[2] || *cursor >= WN8030_FRAME_BYTES)
+        return Wn8030Invalid;
+
+    const unsigned offset = *cursor < 3 ? 3 : *cursor;
+    const unsigned available = WN8030_FRAME_BYTES - offset;
+    const uint8_t *report = frame + offset;
+    unsigned wire = 0, hid = 0;
+    int kind = Wn8030Other;
+    switch (report[0]) {
+    case WN8030_MOUSE_ID:    wire = hid = WN8030_MOUSE_REPORT;    kind = Wn8030Mouse; break;
+    case WN8030_KEYBOARD_ID: wire = hid = WN8030_KEYBOARD_REPORT; kind = Wn8030Keyboard; break;
+    case WN8030_CONSUMER_ID: wire = 5; hid = WN8030_CONSUMER_REPORT; kind = Wn8030Consumer; break;
+    case WN8030_TOUCHPAD_ID: wire = hid = WN8030_TOUCHPAD_REPORT; kind = Wn8030Touchpad; break;
+    case 0x22: wire = 16; break;
+    case 0x23: wire = 32; break;
+    case 0x24: case 0x26: wire = available; break;
+    }
+    /* The fixed-size read may have stale data after the end marker. */
+    if (!wire || wire > available) {
+        *cursor = WN8030_FRAME_BYTES;
+        return Wn8030Invalid;
+    }
+    *cursor = offset + wire;
+    out->record = report;
+    out->wire_length = wire;
+    if (hid) {
+        out->report = report;
+        out->length = hid;
+    } else {
+        kind = vendor_report(report, wire, out);
+    }
+    return out->kind = kind;
 }
 
-struct wn8030_census native_keyboard_census = {.palm_x = {-1, -1}, .palm_y = {-1, -1}};
-
-void wn8030_touchpad_census(struct wn8030_census *census, const uint8_t in[WN8030_TOUCHPAD_REPORT])
+void wn8030_keyboard_report(uint16_t *held, const uint8_t in[WN8030_KEYBOARD_REPORT],
+                           uint8_t out[WN8030_KEYBOARD_REPORT])
 {
-    uint32_t confident = 0, palms = 0, mask = 0, beyond = 0;
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) {
-        const uint8_t *p = in + 2 + 6 * f;
-        if (!(p[0] & 1u)) continue;
-        if (f >= in[WN8030_TOUCHPAD_REPORT - 1]) beyond = 1;
-        if (p[0] & 4u) ++confident;
-        else {++palms; mask |= 1u << f;}
-    }
-    ++census->reports;
-    census->beyond += beyond;
-    if (in[WN8030_TOUCHPAD_REPORT - 1] > WN8030_TOUCHPAD_FINGERS) ++census->more;
-    if (!palms) {
-        if (confident) ++census->fingers;
-        else ++census->idle;
-        census->last_palms = 0;
-        return;
-    }
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) {
-        if (!(mask & 1u << f)) continue;
-        const uint8_t *p = in + 2 + 6 * f;
-        const uint16_t x = (uint16_t)(p[2] | p[3] << 8), y = (uint16_t)(p[4] | p[5] << 8);
-        if (census->palm_x[0] < 0 || x < census->palm_x[0]) census->palm_x[0] = x;
-        if (x > census->palm_x[1]) census->palm_x[1] = x;
-        if (census->palm_y[0] < 0 || y < census->palm_y[0]) census->palm_y[0] = y;
-        if (y > census->palm_y[1]) census->palm_y[1] = y;
-        if (!confident && (census->last_palms & 1u << f) && census->last_id[f] == p[1]) {
-            ++census->palm_pairs;
-            census->palm_travel += (uint32_t)(x > census->last_x[f] ? x - census->last_x[f] : census->last_x[f] - x) +
-                                   (uint32_t)(y > census->last_y[f] ? y - census->last_y[f] : census->last_y[f] - y);
+    for (unsigned i = 0; i < WN8030_KEYBOARD_REPORT; ++i) out[i] = in[i];
+    /* Rollover keeps the previous Fn state until the next complete report. */
+    for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i)
+        if (in[i] >= 1 && in[i] <= 3) return;
+
+    const uint8_t fn = in[1] & 0x10u;
+    uint16_t present = 0;
+    for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i) {
+        const uint8_t key = in[i];
+        unsigned slot;
+        if (key >= 0x1e && key <= 0x27) slot = key - 0x1e;
+        else if (key >= 0x2d && key <= 0x2e) slot = key - 0x2d + 10;
+        else continue;
+
+        const uint16_t bit = (uint16_t)(1u << slot);
+        present |= bit;
+        if (fn || (*held & bit)) {
+            *held |= bit;
+            out[i] = (uint8_t)(0x3a + slot);
         }
-        census->last_id[f] = p[1]; census->last_x[f] = x; census->last_y[f] = y;
     }
-    if (confident) {
-        ++census->mixed;
-        census->last_palms = 0;
-        return;
-    }
-    census->last_palms = (uint8_t)mask;
-    ++census->palms[palms - 1];
-    uint32_t nth = 0;
-    for (uint32_t k = 0; k < WN8030_TOUCHPAD_FINGERS; ++k) nth += census->palms[k];
-    if (census->samples < WN8030_PALM_SAMPLES && nth == 1u << (2 * census->samples)) {
-        uint8_t *kept = census->sample[census->samples++];
-        for (uint32_t i = 0; i < WN8030_TOUCHPAD_REPORT; ++i) kept[i] = in[i];
-    }
+    *held &= present;
+    if (*held) out[1] &= (uint8_t)~0x10u;
 }
 
-/* 1: a report's only touching contact is kept although the controller gives it no confidence. On macOS the controller marks
- * every contact that way for 3 to 28 s at first use and the pointer did not move; the cause is not known, so this stands in for
- * it: a single contact is taken as the finger, and two or more without confidence are still lifted as resting hands. */
-int wn8030_keep_lone_contact = 0;
-
-unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT], uint8_t out[WN8030_TOUCHPAD_REPORT])
+unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT],
+                               uint8_t out[WN8030_TOUCHPAD_REPORT])
 {
-    unsigned lifted = 0, touching = 0;
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) if (in[2 + 6 * f] & 1u) ++touching;
-    wn8030_touchpad_census(&native_keyboard_census, in);
-    for (uint32_t i = 0; i < WN8030_TOUCHPAD_REPORT; ++i) out[i] = in[i];
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) {
-        uint8_t *p = out + 2 + 6 * f;
-        uint32_t y = (uint32_t)p[4] | (uint32_t)p[5] << 8;
-        if (y > WN8030_TOUCHPAD_Y_MAX) y = WN8030_TOUCHPAD_Y_MAX;
-        put_le16(p + 4, WN8030_TOUCHPAD_Y_MAX - y);
-        if ((p[0] & 1u) && !(p[0] & 4u) && !(wn8030_keep_lone_contact && touching == 1)) {p[0] = (uint8_t)(p[0] & ~3u); ++lifted;}
+    for (unsigned i = 0; i < WN8030_TOUCHPAD_REPORT; ++i) out[i] = in[i];
+    if (out[20] > WN8030_TOUCHPAD_FINGERS) out[20] = WN8030_TOUCHPAD_FINGERS;
+
+    unsigned lifted = 0;
+    for (unsigned i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
+        uint8_t *contact = out + 2 + 6 * i;
+        const uint32_t x = contact[2] | (uint32_t)contact[3] << 8;
+        const uint32_t y = contact[4] | (uint32_t)contact[5] << 8;
+        put_le16(contact + 2, x <= WN8030_TOUCHPAD_X_MAX ? x : WN8030_TOUCHPAD_X_MAX);
+        put_le16(contact + 4, y <= WN8030_TOUCHPAD_Y_MAX ? WN8030_TOUCHPAD_Y_MAX - y : 0);
+        if ((contact[0] & 1u) && !(contact[0] & 4u)) {
+            contact[0] &= (uint8_t)~3u;
+            ++lifted;
+        }
     }
     return lifted;
 }
 
-/* Pointer motion keeps the controller counts. Scroll uses 48 counts (about 1.5 mm) per step. */
-#define WN8030_SCROLL_COUNTS 48
-static int32_t pointer_take(int32_t *pending, int32_t unit, int32_t limit)
+void wn8030_release_reports(uint8_t keyboard[WN8030_KEYBOARD_REPORT],
+                            uint8_t consumer[WN8030_CONSUMER_REPORT],
+                            uint8_t touchpad[WN8030_TOUCHPAD_REPORT])
 {
-    int32_t steps = *pending / unit;
-    if (steps > limit) steps = limit;
-    if (steps < -limit) steps = -limit;
-    *pending -= steps * unit;
-    return steps;
+    zero(keyboard, WN8030_KEYBOARD_REPORT);
+    zero(consumer, WN8030_CONSUMER_REPORT);
+    zero(touchpad, WN8030_TOUCHPAD_REPORT);
+    keyboard[0] = WN8030_KEYBOARD_ID;
+    consumer[0] = WN8030_CONSUMER_ID;
+    touchpad[0] = WN8030_TOUCHPAD_ID;
 }
-unsigned wn8030_gap_bucket(uint32_t ms)
-{
-    static const uint32_t below[WN8030_GAP_BUCKETS - 1] = {10, 20, 30, 45, 60, 100, 250};
-    unsigned bucket = 0;
-    while (bucket < WN8030_GAP_BUCKETS - 1 && ms >= below[bucket]) ++bucket;
-    return bucket;
-}
-
-unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
-                               uint8_t out[WN8030_POINTER_REPORT])
-{
-    return wn8030_pointer_report_at(state, touchpad, state->at_ms, out);
-}
-
-unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
-                                  uint8_t out[WN8030_POINTER_REPORT])
-{
-    /* A report this long after the one before is a new touch, whatever contact ids it carries (unsigned: the count may wrap). */
-    const int paused = now_ms - state->at_ms > WN8030_POINTER_GAP_MS;
-    ++state->reports;
-    if (state->fingers) ++state->gaps[wn8030_gap_bucket(now_ms - state->at_ms)];
-    state->at_ms = now_ms;
-    uint32_t fingers = 0;
-    uint8_t ids[WN8030_TOUCHPAD_FINGERS] = {0, 0, 0};
-    int32_t x = 0, y = 0;
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) {
-        const uint8_t *p = touchpad + 2 + 6 * f;
-        if (!(p[0] & 1u)) continue;
-        /* The ids in ascending order, whatever slots the controller keeps them in. */
-        uint32_t at = fingers;
-        for (; at && ids[at - 1] > p[1]; --at) ids[at] = ids[at - 1];
-        ids[at] = p[1];
-        x += (int32_t)((uint32_t)p[2] | (uint32_t)p[3] << 8);
-        y += (int32_t)((uint32_t)p[4] | (uint32_t)p[5] << 8);
-        ++fingers;
-    }
-    if (fingers) {x /= (int32_t)fingers; y /= (int32_t)fingers;}
-    int same = fingers == state->fingers;
-    for (uint32_t f = 0; same && f < fingers; ++f) same = ids[f] == state->ids[f];
-    /* Fingers that came, went or changed places, or come back after a pause, start from where they are: no jump. */
-    if (fingers && same && paused) ++state->restarts;
-    if (fingers && same && !paused) {
-        /* In the report as it arrives here Y grows away from the user (seen on the tablet: with Y taken as growing downwards the
-         * pointer went down when the finger went up), so the pointer's Y is its negative and moving up scrolls up. */
-        const int32_t dx = x - state->x, dy = state->y - y;
-        if (fingers == 1) {state->move_x += dx; state->move_y += dy;}
-        else {state->scroll_x += dx; state->scroll_y -= dy;}
-    }
-    if (fingers != state->fingers || paused) state->move_x = state->move_y = state->scroll_x = state->scroll_y = 0;
-    state->fingers = (uint8_t)fingers; state->x = x; state->y = y;
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) state->ids[f] = ids[f];
-    /* The click is the button it began as for as long as it is held: fingers that lift or land during the press do not turn a
-     * right click into a left one or a drag into a right click. */
-    uint8_t buttons = 0;
-    if (touchpad[1] & 1u) {
-        if (!state->click) state->click = fingers >= 2 ? 2u : 1u;
-        buttons |= state->click;
-    } else state->click = 0;
-    if (touchpad[1] & 2u) buttons |= 2u;
-    const int32_t mx = pointer_take(&state->move_x, 1, 32767), my = pointer_take(&state->move_y, 1, 32767);
-    const int32_t sy = pointer_take(&state->scroll_y, WN8030_SCROLL_COUNTS, 127), sx = pointer_take(&state->scroll_x, WN8030_SCROLL_COUNTS, 127);
-    if (!mx && !my && !sx && !sy && buttons == state->buttons) return 0;
-    state->buttons = buttons;
-    ++state->sent;
-    out[0] = WN8030_POINTER_ID; out[1] = buttons;
-    put_le16(out + 2, (uint16_t)(int16_t)mx); put_le16(out + 4, (uint16_t)(int16_t)my);
-    out[6] = (uint8_t)(int8_t)sy; out[7] = (uint8_t)(int8_t)sx;
-    return WN8030_POINTER_REPORT;
-}
-

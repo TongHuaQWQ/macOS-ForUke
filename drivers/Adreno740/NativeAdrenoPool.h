@@ -28,7 +28,7 @@
  * Lock order: the allocator's gate is a leaf. It is taken under the driver's lock, under IOKit's memory lock (a view descriptor's
  * free) or under no lock; nothing is called with it held. Registration has its own lock, taken before the gate, so the kernel
  * bitmaps of a new range are made without the gate. Zero fill and cache maintenance run with no lock at all. */
-/* mapping: the run in its range's kernel mapping. viewed: a client could have mapped a page of it since its last zero fill. */
+/* mapping: kernel physical token or host pointer for the run. viewed: a client could have mapped a page of it since its last zero fill. */
 struct NativeAdrenoPoolRun {uint64_t physical,bytes;void *mapping;uint64_t viewed;};
 struct NativeAdrenoPoolGrant {
     uint32_t references,count,capacity;

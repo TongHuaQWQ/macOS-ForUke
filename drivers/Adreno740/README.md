@@ -1,8 +1,8 @@
 # Adreno740
 
-A740 kernel GPU driver.
+Native XNU Adreno driver. Owns GMU startup, the CP ring, BOs, native 4 KiB SMMU contexts, fences and cache maintenance.
 
-The implementation covers A740 on SM8550. GPU commands and scanout copy have been verified on sheng. Platform inputs provide firmware, power policy, and memory resources.
+Current state on sheng (Adreno 740): GPU commands and the scanout copy run on hardware. The same driver carries an Adreno 732 (SM7675, `gen71100` firmware) profile for uke; its SoC-specific values are selected from the GPU node's `qcom,chipid` and `reg-names`, the current iPadOS 27 integration awaits device qualification. The profile enables CP preemption with a 2196 KiB record, 1.5 MiB GMEM and the board GMU counter offset. IFPC remains disabled by the startup policy.
 
 Two priority rings preserve queue FIFO and per-ring page tables. Context switching uses the executed-table snapshot, GMEM save/restore and a preemption postamble. The host scheduling check covers packet sequencing, priority changes and fence-history rollover; board policy selects the mode.
 
@@ -26,6 +26,10 @@ A waiter sleeps until the completion pass finds its fence written on the ring th
 
 The GPU maps its own memory non-cacheable, so it sees what DRAM holds. User BOs are write-combined for the CPU. The GPU context's eleven kernel buffers (SQE, rings, memptrs, preemption records, 8548 KiB) are declared synchronized (`NativeAdrenoMemory::declareSynchronized`): their users write them through a non-cacheable view or clean what they stored, so a map, an unmap and a submission leave them alone. The first 8 submissions and every 1024th compare the head of each buffer as a CPU cache and DRAM hold it; a dirty line ends that trust and the buffers are cleaned at every submission again. A submission, a completion and the write-combine re-assertion visit only the mappings they have work for. `gpu-maint-all=1` visits every mapping and maintains the synchronized buffers like any other memory, for a comparison. Counters: `native_adreno_maint_kind` (maintenance at submissions by kind of mapping), `native_adreno_maint_walk` (mappings visited), `native_adreno_sync_audit`, `native_adreno_sync_skips`, `native_adreno_submit_us` (a submission's time by phase). The submission log reads the first IB's words only with `diag=1`.
 
+## System BO allocation preflight
+
+The native IOUserClient preflight reads the connection's BO size limit and physical address width from immutable copies published at mount. The subsequent dispatch still checks the live client and adopts prepared pages under the driver lock. An allocation that races close returns unused prepared pages through the existing finish callback.
+
 ## Memory accounting
 
 `native_adreno_bo_owners` and `native_adreno_bo_sizes` count the system BOs by allocating process and by size. `native_adreno_import_memory` and `native_adreno_import_owners` count the imported memory the driver keeps wired, in all and by importing process. `native_adreno_view_owners` counts the BO views each process maps; the VM bills a view to the mapping task by its size.
@@ -46,4 +50,66 @@ Counters: `native_adreno_pool_state` (ranges, KiB total, free and lowest free, g
 
 The hang check takes a CP snapshot before recovery and retains it until the next hang. `native_adreno_stall_hang` identifies that hang. For a fault with a zero upper address word, `native_adreno_stall_fault` searches the job's IB1s and up to 512 referenced IB2s for the low word and a nearby base followed by zero. Matches are diagnostic candidates, not decoded address operands. Each new snapshot clears the previous search.
 
+The switch watchdog counts each timed-out switch once. A failed register read during the timeout snapshot leaves the ring available to the recovery path.
+
+The first 16 submission refusals are retained in `native_adreno_submit_rejections` and Uke GPU trace event 73. Records identify the validation stage, IB index, native status and requested or mapped ranges. Busy ring retries are excluded. The first 16 hangs also record the pre-reset CP state, SMMU status and recovery result. With `gpu-trace=1` or `gpu-trace=2`, these records are retained in the trace metadata.
+
 `NativeGpuPerfCounters.h` defines the opt-in 19-counter A7XX BR plan used by sheng diagnostics. Capture records selector readback, unstable 64-bit reads, reset masks and preemption epochs. The host check verifies the register plan against pinned Mesa XML.
+
+
+Recovery transitions retain a concise kernel-log record with the hung fence, restart result, replay/guilty flags, preemption recovery words and latched SMMU fault. An explicit NUL on the existing plugin marker text also persists bounded refusal summaries before the client exits. Request structures, recovery behavior and scheduling are unchanged; frame/pixel capture stays opt-in.
+
+
+## Uke iPadOS 27 acceptance (2026-11-03)
+
+The gen7_11_0/0x43030b00 port is part of the user-accepted uke 24A446 GPU baseline `90B6BC701210D9DB`: prior boot, icons/widgets, Settings and Dock UI-restart symptoms are reported resolved. Per-process VM, mode-2 dual-ring preemption, FIFO/priority and recovery remain enabled. This report does not independently quantify frame times, concurrent-client stress or repeated reboot cache reuse.
+
+
+## Optional native-XNU page preparation (2026-11-04 candidate)
+
+A matching native-XNU call adapter can invoke `native_adreno_prepare_external` before taking IOUserClient's mapping-exclusion lock and pass its private context to the unchanged locked dispatch. Only eligible system BoAlloc pages are prepared; the core rechecks liveness/limits before adoption. Unadopted pages and the faultable allocation diagnostic stack walk are cleaned up through `native_adreno_finish_external` after leaving that lock. An active IPC pin spans prepare/dispatch/cleanup. Default IOKit locking, map/unmap/close and request ABI stay enabled; without the adapter the original path remains. Allocation trace flag16 identifies preflight.
+
+This addresses uke's measured114ms map lock-wait mechanism in a host-checked, built candidate; hardware gains and120Hz are not qualified. Workspace evidence: docs/status/gpu-prepare-outside-iokit-2026-11-04.md and uke-port/fixes/2026-11-04-gpu-prepare-outside-iokit/.
+
+
+The native preflight adapter is runtime-gated: `native_adreno_preflight_ready` stays0 until GPU publication initializes its classes, lock and context, then becomes1 with release/acquire ordering. Before readiness, the XNU wrapper does not enter its new IPC pin and the driver does not cast unrelated early-boot clients. `native_adreno_preflight_entries` records actual entry; preflight/adoption/lifecycle behavior stays intact. Uke DACD0576367904C3 is built and flashed for hardware verification; the complete cause of the earlier SystemOS timeout and120Hz gains remain unqualified.
+
+
+The same runtime-gated private preflight context also handles nonzero-timeout WaitFence calls outside IOUserClient's mapping-exclusion lock. Existing fence validation, timeout, retirement and recovery execute unchanged; the locked consumer rechecks request/client/liveness and returns the actual result once. Successful close is published with release ordering and observed by the waiting loop. Zero-timeout polls remain on the original path. The board export can report native_adreno_wait_preflight calls/elapsed/max/non-success (including timeout). This targets the DACD hardware trace of WaitSemaphores holding a reader while CPU mapping waits61ms; the next candidate's hardware benefit remains unqualified.
+
+Both preflight allocations explicitly assign `NativeAdrenoPreparedAlloc{}` after `IONew`. IOKit allocation does not invoke C++ member initializers: zero-filled storage alone leaves `method` at0 instead of BoAlloc2. The wait-version hardware trace confirmed all58 large allocations fell back inside the original lock (flags11), including162ms of mapping exclusion. The corrected host check uses raw zero-filled allocation and rejects that fallback; the old implementation fails this control. The four-minute UI freeze remains unqualified until device verification.
+
+With sheng-diag enabled, the first eight detected hangs save CP registers before restart, plus separately labeled prior stall/IB/switch buffers to the kernel log. diagnosticState reports read failure without poisoning a ring; the existing stallState failure behavior remains. Recovery, submission, timeouts and normal-frame sampling are unchanged. This observation candidate targets the measured post-lock-fix GPU recoveries; it is not a latency fix.
+
+The lightweight execution-counter variant uses `sheng-gpu-trace=2` with `sheng-diag=2`. Events 66–68 carry 21 BR counter values and the window validity fields without inserting per-pass GPU timestamp packets.
+
+The expanded lightweight variant adds ten BR SP counters in slots7..16 through
+RBBM_PERFCTR_SP: UCHE/RB backpressure, wave context/wait and long/short sync,
+local-memory instructions, FS half ALU and EFU working. Event69 appends them
+with the explicit BR scope marker0x4252001f; events66–68 and the original21 values stay unchanged.
+The decoder accepts both captures and rejects windows crossing counter plans.
+Sampling remains about32ms with the existing reset/preemption/vote validity
+checks; no per-pass GPU timestamps are added. This is diagnostic classification,
+not a measured performance fix.
+
+The old marker31 used SP24..33, which a7xx_perfcntrs.json assigns to BV.
+It is decoded as bv_legacy and excluded from BR attribution. Entirely flat
+extra counters during shader activity fail the new activity check. XML address
+existence and selector readback alone never establish the pipeline scope.
+
+## Uke upstream synchronization (2026-11-11 candidate)
+
+The Uke integration merges upstream through 9d99240, retaining the A732 board
+profile, runtime-gated IOKit preflight and BR trace mode 2. Pool grants participate
+in preflight ownership and cleanup through `NativeAdrenoSystemPages::held()`;
+the physical output-width admission applies before pool preparation. Allocation
+trace flag16 retains its Uke preflight meaning, with flag32 recording a pool grant.
+Completion-pass fence wakeups, ring switching, synchronized-buffer maintenance,
+mailbox sleep and owner/view counters follow upstream. Build and hardware results
+are recorded separately in the workspace's CPU/GPU synchronization report.
+
+When a failed ring switch strands work that never executed, recovery resets the completion fence to the predecessor of the oldest outstanding job and replays that job. A task blamed for an actual execution hang follows the existing skip policy. The submission regression checks the emitted replay and keeps the stranded job pending until its fence completes.
+
+## Continuous diagnostic readers
+
+`native_gpu_trace_since` copies a bounded batch using an independent sequence cursor and nonblocking slot reads. It counts overwritten and busy records, leaves the ordinary snapshot unchanged, and performs no allocation, device I/O or GPU lock acquisition. Uke uses it from its independent FUA flight-journal writer. This is a recording interface; rendering and recovery policy are unchanged.

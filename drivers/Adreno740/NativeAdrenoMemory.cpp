@@ -4,7 +4,6 @@
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/task.h>
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
@@ -202,10 +201,7 @@ IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous
         descriptor_->getLength()!=bytes)goto failed;
     status=takeSegments(descriptor_,bytes,limit,contiguous);
     if(status!=kIOReturnSuccess)goto failed;
-    {
-        volatile uint64_t *words=static_cast<volatile uint64_t *>(mapping_);
-        for(size_t i=0;i<bytes/sizeof(uint64_t);++i)words[i]=0;
-    }
+    bzero(mapping_,bytes);
     status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
     if(status!=kIOReturnSuccess)goto failed;
     NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
@@ -255,7 +251,7 @@ static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combin
     if(wired)*wired=mach_absolute_time();
     return descriptor;
 }
-IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out,unsigned bits)
+IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out,unsigned bits,bool coherent)
 {
     if(!out || out->held() || !bytes || (bytes&4095) || (bits && !outputWidth(bits)))return kIOReturnBadArgument;
     /* Pool pages first: taken and zero-filled here, outside the driver's lock. Nothing to clean, no cache holds them. */
@@ -273,8 +269,9 @@ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,Nati
     if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
     if(descriptor->getLength()!=bytes) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
     bool cleaned=false;
-    /* Default-attribute pages may still hold the zero fill in a CPU's cache: written back here, by physical runs, as allocateSystem would. */
-    if(!write_combined) {
+    /* Default-attribute pages may still hold the zero fill in a CPU's cache: written back here, by physical runs, as allocateSystem would.
+     * R1-1: Under gpu-owned-coherent=1 (coherent==true), the GPU reads owned BOs coherently via SMMU WB-IS PTEs; skip the zero-fill clean. */
+    if(!write_combined && !coherent) {
         cleaned=true;
         for(size_t offset=0;offset<bytes && cleaned;) {
             IOByteCount length=0;
@@ -298,7 +295,7 @@ void NativeAdrenoMemory::discardSystem(NativeAdrenoSystemPages *pages)
     if(pages->grant)NativeAdrenoPoolRelease(pages->grant);
     *pages=NativeAdrenoSystemPages{};
 }
-IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t budget,bool write_combined,NativeAdrenoSystemPages *prepared)
+IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t budget,bool write_combined,NativeAdrenoSystemPages *prepared,bool coherent)
 {
     if(descriptor_ || grant_ || spans_ || quarantined_)return kIOReturnBusy;
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget)return kIOReturnBadArgument;
@@ -329,8 +326,8 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t bu
     if(status==kIOReturnSuccess) {
         system_=true;prepared_=true;bytes_=bytes;write_combined_=write_combined;owner_pid_=proc_selfpid();noteSystem((int64_t)bytes,owner_pid_);
         if(descriptor_)status=descriptor_->getLength()==bytes?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
-        /* Default-attribute pages may still hold the zero fill in this CPU's cache: written back before the GPU reads them. */
-        if(status==kIOReturnSuccess && descriptor_ && !write_combined && !cleaned) {
+        /* Default-attribute pages may still hold the zero fill in this CPU's cache: written back before the GPU reads them (unless owned-coherent). */
+        if(status==kIOReturnSuccess && descriptor_ && !write_combined && !coherent && !cleaned) {
             status=maintainImported(0,bytes,NativeAdrenoClean);
             NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
         }
@@ -424,55 +421,18 @@ failed:
 }
 IOReturn NativeAdrenoMemory::borrow(void *mapping,uint64_t physical,size_t bytes)
 {
-    if(descriptor_ || grant_ || imported_ || spans_ || quarantined_ || borrowed_ || adopted_map_)return kIOReturnBusy;
+    if(descriptor_ || grant_ || imported_ || spans_ || quarantined_ || borrowed_)return kIOReturnBusy;
     if(!mapping || ((uintptr_t)mapping&4095) || !physical || (physical&4095) || !bytes || (bytes&4095))return kIOReturnBadArgument;
     spans_=IONewData(NativeAdrenoPhysicalSpan,1);
     if(!spans_)return kIOReturnNoMemory;
     span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
     mapping_=mapping;bytes_=bytes;prepared_=true;borrowed_=true;
-    {
-        volatile uint64_t *words=static_cast<volatile uint64_t *>(mapping_);
-        for(size_t i=0;i<bytes/sizeof(uint64_t);++i)words[i]=0;
-    }
-    return kIOReturnSuccess;
-}
-IOReturn NativeAdrenoMemory::adopt(uint64_t physical,size_t bytes,unsigned bits)
-{
-    if(descriptor_ || grant_ || imported_ || spans_ || quarantined_ || borrowed_ || adopted_map_)return kIOReturnBusy;
-    if(!physical || (physical&4095) || !bytes || (bytes&4095) || !outputWidth(bits) ||
-        physical>UINT64_MAX-bytes)return kIOReturnBadArgument;
-    const uint64_t limit=UINT64_C(1)<<bits;
-    if(physical>=limit || bytes>limit-physical)return kIOReturnUnsupported;
-    NativeAdrenoCpuState cpu{};
-    IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
-    IODeviceMemory *mem=IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(physical),bytes);
-    if(!mem) {noteKernelFailure(1,kIOReturnNoMemory,bytes,bits,true);return kIOReturnNoMemory;}
-    IOMemoryMap *map=mem->map(kIOMapAnywhere|kIOMapWriteCombineCache);
-    mem->release();
-    if(!map) {noteKernelFailure(2,kIOReturnNoMemory,bytes,bits,true);return kIOReturnNoMemory;}
-    void *va=reinterpret_cast<void *>(map->getVirtualAddress());
-    if(!va || (uintptr_t(va)&4095) || map->getLength()!=bytes) {
-        noteKernelFailure(3,kIOReturnUnsupported,bytes,bits,true);
-        map->release();
-        return kIOReturnUnsupported;
-    }
-    spans_=IONewData(NativeAdrenoPhysicalSpan,1);
-    if(!spans_) {
-        noteKernelFailure(3,kIOReturnNoMemory,bytes,bits,true);
-        map->release();
-        return kIOReturnNoMemory;
-    }
-    span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
-    volatile uint64_t *words=static_cast<volatile uint64_t *>(va);
-    for(size_t i=0;i<bytes/sizeof(uint64_t);++i)words[i]=0;
-    __asm__ volatile("dsb sy":::"memory");
-    adopted_map_=map;mapping_=va;bytes_=bytes;prepared_=true;write_combined_=true;
-    native_adreno_bo_memory[6]=native_adreno_bo_memory[6]+1;
+    bzero(mapping_,bytes);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMemory::makeWriteCombined()
 {
-    if(!descriptor_ || system_ || imported_ || adopted_map_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !mapping_ || !span_count_)
+    if(!descriptor_ || system_ || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !mapping_ || !span_count_)
         return kIOReturnNotReady;
     IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoCleanInvalidate);
     if(status)return status;
@@ -483,10 +443,7 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
 }
 IOReturn NativeAdrenoMemory::declareSynchronized()
 {
-    if(!prepared_ || quarantined_ || device_references_ || !mapping_ || !span_count_)
-        return kIOReturnNotReady;
-    if(adopted_map_) {synchronized_=true;return kIOReturnSuccess;}
-    if(!descriptor_ || system_ || imported_ || borrowed_)
+    if(!descriptor_ || system_ || imported_ || borrowed_ || !prepared_ || quarantined_ || device_references_ || !mapping_ || !span_count_)
         return kIOReturnNotReady;
     const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoCleanInvalidate);
     if(status)return status;
@@ -500,8 +457,8 @@ IOReturn NativeAdrenoMemory::release()
 {
     native_adreno_trace_stage=30;
     if(device_references_ || quarantined_)return kIOReturnBusy;
-    /* System memory's pages and adopted reserved pools never call pmap_set_cache_attributes. */
-    if(system_ || adopted_map_)write_combined_=false;
+    /* System memory's pages go back to the VM with the default attribute (vm_object_reap), as they came. */
+    if(system_)write_combined_=false;
     if(write_combined_) {
         /* The pages go back to the VM cacheable, as they came. */
         const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,false);
@@ -547,7 +504,6 @@ IOReturn NativeAdrenoMemory::release()
     if(system_) {noteSystem(-(int64_t)bytes_,owner_pid_);system_=false;}
     if(import_noted_) {noteImport(-(int64_t)bytes_,owner_pid_);import_noted_=false;}
     if(borrowed_) {borrowed_=false;prepared_=false;}
-    if(adopted_map_) {adopted_map_->release();adopted_map_=nullptr;prepared_=false;}
     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;owner_uncached_=false;synchronized_=false;
     return kIOReturnSuccess;
@@ -578,7 +534,6 @@ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset,size_t bytes,bool wr
     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
     /* Pages every CPU mapping holds non-cacheable carry no line to clean. */
-    if(adopted_map_) {__asm__ volatile("dsb sy":::"memory");return kIOReturnSuccess;}
     if(!holdsCpuLines(include_write_combined))return kIOReturnSuccess;
     if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);}
     if(write_combined_) {  /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
@@ -594,7 +549,7 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes,unsi
 {
     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
-    if(grant_ || adopted_map_ || (imported_ && owner_uncached_))return kIOReturnSuccess;
+    if(grant_ || (imported_ && owner_uncached_))return kIOReturnSuccess;
     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
     if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);}
     if(write_combined_)return kIOReturnSuccess;
@@ -602,10 +557,15 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes,unsi
     if(!mapping_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);   /* system memory */
     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,NativeAdrenoInvalidate);
 }
-/* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain each span's part of
- * [offset, offset+bytes) by physical address. */
+/* Host models can provide the per-span physical maintenance implementation. */
+extern IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *,size_t,
+    size_t,size_t,NativeAdrenoCacheOperation) __attribute__((weak));
+
+/* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one). */
 IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
 {
+    if(NativeAdrenoMaintainPhysicalSpans)
+        return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op);
     for(size_t i=0;i<span_count_;++i) {
         const NativeAdrenoPhysicalSpan &span=spans_[i];
         const size_t begin=offset>span.offset?offset:span.offset;

@@ -1,7 +1,21 @@
 # macOS-ForUke
 
 Device repository for the Xiaomi Pad 7 / POCO Pad X1 (`uke`, SM7675 "Cliffs", Adreno 732), running
-**macOS 26.5.2 (build 25F84)** through UEFI with a self-built XNU.
+**macOS 27.3 (build `26C5035r`, profile `macos-27.3-uke`)** through UEFI with a locally cross-built 4 KiB arm64e/PAC XNU kernel.
+
+## Current Hardware-Verified Status (2026-12-03 · `bt181b`)
+
+| Area | Status | Hardware Evidence (`bt178`–`bt181b`) |
+| --- | --- | --- |
+| **Desktop & Graphics** | ✅ Hardware-verified | Full macOS 27.3 GUI (`WindowServer`), `UniXNU/AdrenoMetal@bfb49d4e` (PR `#77`/`#78`/`#79`/`#84`: M6.2–M6.5 memory governance, compositor worker QoS, Terminal/Electron render fix) + `Allenwdk/Adreno735@712b83d4` (`sheng-gpu-owned-coherent=1`, exact scanout producer fence); `Wired ~1.95 GiB`, `Swapouts = 0`, GPU `pll0 l98` (950 MHz) |
+| **Display Scanout** | ✅ Hardware-verified | `Allenwdk/GopFramebuffer@1f32c5f` MDP hardware zero-copy direct scanout (`dpu-scanout=2`, 120 Hz VSync): `UKE DPU: smmu=80000002 flips=4755 maps=3 fail=0 slow=0 maxus=10025` |
+| **CPU / L3 DVFS** | ✅ Hardware-verified | `CpuFreqProbe.cpp` (`cpufreq=4`) + `sheng_cpu_idle_mach`: SM7675 A520 (`1900 MHz`) / A720 (`2611 MHz`) / X4 (`1651–2803 MHz` dynamic scaling) + L3 (`1593 MHz`) + Touch Boost & Frame Floor |
+| **Touch & Input** | ✅ Hardware-verified | NT36532 native macOS multi-touch (`touch-hid=1`, `displayUUID` / `kUSBContainerID`) |
+| **Wi-Fi & SSH** | ✅ Hardware-verified | WCN6750 (`uke-wifi=3`) + `ShengEthernet` (`en0`) + DHCP + live root SSH debugging |
+| **Battery & Charging** | ✅ Hardware-verified | ADSP `battmgr` telemetry & active charging (`-2831 mA` to `-3337 mA`) |
+| **Keyboard Cover** | 🟡 Compiled & PAC-audited | `nanosic,803` / `WN8030` + awake polarity/edge-FIFO (`225c698`) + stock QTEE `devauth` TA auth (`a7bb927`); `__ZTV18ShengKeyboardCover` 74-slot PAC vtable verified (awaiting hardware delivery) |
+| **USB (`QcomDwc3`)** | 🟡 Compiled & PAC-audited | Synced `Allenwdk/QcomDwc3@7eb6ccf` (296 bindings, silent IRQ logging, UCSI fix); default `usb=0` until next USB host test |
+| **Persistent Logs** | ✅ Hardware-verified | `userdata` tail 32 MiB ring buffer (`sheng-log=1`) + 30s `UKE CPUFREQ` / `UKE DPU` / `UKE GPU` / `UKE MEM` telemetry |
 
 ## 1. What this is
 
