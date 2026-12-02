@@ -31,10 +31,12 @@
     // This unit is the 8 GB SKU (MemTotal 7492 MiB); the live /memory reg shows the
     // fragments 0x880000000+0x2FB00000, 0x8B0000000+0x9F00000 and 0x8BA100000+0x1E00000
     // besides this run, and the 12 GB reference machine used 0x8C0000000+0x240000000.
-    memory@8c0000000 {
+    memory@880000000 {
         device_type = "memory";
-        // 5 GiB minus the 2 MiB panic-log region reserved at the tail (see [payload.adt] panic_region).
-        reg = <0x00000008 0xC0000000 0x00000001 0x3FE00000>;
+        // Covers 0x880000000..0x9FFE00000 (6 GiB minus 2 MiB pram): sets /chosen/dram-base = 0x880000000 so
+        // arm_vm_outside_init() adopts the +952 MiB high DRAM fragments (0x880000000..0x8BBF00000) while
+        // skipping low DRAM (< 0x880000000) to stay within the 4 GiB outside-span limit.
+        reg = <0x00000008 0x80000000 0x00000001 0x7FE00000>;
     };
 
     cpus {

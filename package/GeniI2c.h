@@ -63,7 +63,6 @@ extern "C" {
 #define GENI_PROTO_I2C 3u
 #define GENI_OP_WRITE 1u
 #define GENI_OP_READ 2u
-#define GENI_OP_WRITE_READ 3u
 #define GENI_STOP_STRETCH (1u << 2)
 
 typedef struct {
@@ -77,11 +76,11 @@ enum {GeniPending = 0, GeniDone = 1, GeniFailed = 2};
 /* Why the last transfer failed. */
 enum {GeniOk = 0, GeniErrBusy = 1, GeniErrBus = 2, GeniErrTimeout = 3, GeniErrNoData = 4, GeniErrState = 5};
 
-typedef struct GeniI2c {
+typedef struct {
     GeniIo io;
     uint8_t address, phase, reading, hold;
     uint8_t reg, value, error, data;
-    uint8_t tx_words, rx_length, combined;
+    uint8_t tx_words, rx_length;
     uint32_t tx[2], length;
     uint32_t rx;                     /* the bytes read, first byte in bits 7:0 */
     uint32_t error_status;           /* the M_IRQ status of the last failure */
@@ -98,8 +97,6 @@ typedef struct GeniI2c {
 int geni_i2c_prepare(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_t *config);
 int geni_i2c_start_write(GeniI2c *g, uint8_t reg, uint8_t value);
 int geni_i2c_start_read(GeniI2c *g, uint8_t reg);
-/* Same register-address/repeated-START read, issued as one main-sequencer command. */
-int geni_i2c_start_read_combined(GeniI2c *g, uint8_t reg);
 /* Multi-byte forms for devices with wider registers: write 1..8 bytes; or write 1..4 bytes (holding the stop condition), then read 1..4
  * bytes into g->rx. */
 int geni_i2c_start_write_bytes(GeniI2c *g, const uint8_t *bytes, uint32_t length);

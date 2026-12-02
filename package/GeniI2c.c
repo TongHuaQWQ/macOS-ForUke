@@ -43,20 +43,9 @@ static void write_command(GeniI2c *g, const uint8_t *bytes, uint32_t length, int
     g->length = length;
     g->hold = (uint8_t)hold;
     wr(g, GENI_TX_LEN, length);
-    const uint32_t op = g->combined ? GENI_OP_WRITE_READ : GENI_OP_WRITE;
-    wr(g, GENI_M_CMD0, (op << 27) | ((uint32_t)g->address << 9) | (hold ? GENI_STOP_STRETCH : 0));
+    wr(g, GENI_M_CMD0, (GENI_OP_WRITE << 27) | ((uint32_t)g->address << 9) | (hold ? GENI_STOP_STRETCH : 0));
     wr(g, GENI_TX_WATERMARK, 1);
     g->phase = GeniTxWait;
-}
-
-static void prepare_read_fifo(GeniI2c *g, uint32_t length)
-{
-    const uint32_t mark = g->rx_fifo_words > 1 ? g->rx_fifo_words - 1 : 1;
-    g->rx_done = 0;
-    wr(g, GENI_RX_WATERMARK, mark);
-    wr(g, GENI_RX_RFR_WATERMARK, g->rx_fifo_words);
-    wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED | GENI_M_RX_WATERMARK | GENI_M_RX_LAST);
-    wr(g, GENI_RX_LEN, length);
 }
 
 int geni_i2c_start_write(GeniI2c *g, uint8_t reg, uint8_t value)
@@ -73,15 +62,6 @@ int geni_i2c_start_read(GeniI2c *g, uint8_t reg)
     if (g->phase != GeniIdle) return -1;
     g->reading = 1; g->rx_length = 1; g->reg = reg; g->error = GeniOk;
     write_command(g, &reg, 1, 1);
-    return 0;
-}
-
-int geni_i2c_start_read_combined(GeniI2c *g, uint8_t reg)
-{
-    if (g->phase != GeniIdle) return -1;
-    g->reading = 1; g->combined = 1; g->rx_length = 1; g->reg = reg; g->error = GeniOk;
-    prepare_read_fifo(g, 1);
-    write_command(g, &reg, 1, 0);
     return 0;
 }
 
@@ -155,12 +135,12 @@ static int finish(GeniI2c *g, int error, uint32_t status)
 {
     g->phase = GeniIdle;
     wr(g, GENI_TX_WATERMARK, 0);
-    if (g->reading) {
+    if (g->rx_buffer) {
         /* A failed or cancelled read can leave words behind; the next transfer must not take them. */
-        if (error) {g->rx_buffer = 0; drain(g);}
+        if (error) {uint8_t *keep = g->rx_buffer; g->rx_buffer = 0; drain(g); g->rx_buffer = keep;}
         wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
     }
-    g->tx_buffer = 0; g->rx_buffer = 0; g->combined = 0;
+    g->tx_buffer = 0; g->rx_buffer = 0;
     if (!error) {g->done++; return GeniDone;}
     g->error = (uint8_t)error;
     g->error_status = status;
@@ -191,12 +171,10 @@ int geni_i2c_event(GeniI2c *g, uint32_t status)
         else if (status & GENI_M_TX_WATERMARK) {
             for (unsigned i = 0; i < g->tx_words; ++i) wr(g, GENI_TX_FIFO, g->tx[i]);
             wr(g, GENI_TX_WATERMARK, 0);
-            g->phase = g->combined ? GeniReadDone : GeniWriteDone;
+            g->phase = GeniWriteDone;
         }
-        if (g->phase != GeniReadDone) {
-            if (!(status & GENI_M_CMD_DONE)) return GeniPending;
-            if (g->phase == GeniTxWait) return finish(g, GeniErrState, status);  /* done before the data went in */
-        }
+        if (!(status & GENI_M_CMD_DONE)) return GeniPending;
+        if (g->phase == GeniTxWait) return finish(g, GeniErrState, status);  /* done before the data went in */
     }
     if (g->phase == GeniReadDone && g->rx_buffer) {
         drain(g);
@@ -204,24 +182,25 @@ int geni_i2c_event(GeniI2c *g, uint32_t status)
         drain(g);   /* the last words can land after the status was read */
         return g->rx_done == g->rx_total ? finish(g, GeniOk, 0) : finish(g, GeniErrNoData, status);
     }
-    if (g->phase == GeniReadDone) {
-        if (!g->rx_done && GENI_RX_FIFO_WORDS(rd(g, GENI_RX_FIFO_STATUS))) {
-            g->rx = rd(g, GENI_RX_FIFO);
-            g->data = (uint8_t)g->rx;
-            g->rx_done = 1;
-        }
-        if (!(status & GENI_M_CMD_DONE)) return GeniPending;
-        return g->rx_done ? finish(g, GeniOk, 0) : finish(g, GeniErrNoData, status);
-    }
     if (!(status & GENI_M_CMD_DONE)) return GeniPending;
     if (g->phase == GeniWriteDone) {
         if (!g->reading) return finish(g, GeniOk, 0);
-        prepare_read_fifo(g, g->rx_buffer ? g->rx_total : g->rx_length);
+        if (g->rx_buffer) {
+            const uint32_t mark = g->rx_fifo_words > 1 ? g->rx_fifo_words - 1 : 1;
+            wr(g, GENI_RX_WATERMARK, mark);
+            wr(g, GENI_RX_RFR_WATERMARK, g->rx_fifo_words);
+            wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED | GENI_M_RX_WATERMARK | GENI_M_RX_LAST);
+            wr(g, GENI_RX_LEN, g->rx_total);
+        } else wr(g, GENI_RX_LEN, g->rx_length);
         wr(g, GENI_M_CMD0, (GENI_OP_READ << 27) | ((uint32_t)g->address << 9));
         g->phase = GeniReadDone;
         return GeniPending;
     }
-    return finish(g, GeniErrState, status);
+    /* GeniReadDone */
+    if (!(rd(g, GENI_RX_FIFO_STATUS) & 0x1ffffffu)) return finish(g, GeniErrNoData, status);
+    g->rx = rd(g, GENI_RX_FIFO);
+    g->data = (uint8_t)g->rx;
+    return finish(g, GeniOk, 0);
 }
 
 int geni_i2c_poll(GeniI2c *g)

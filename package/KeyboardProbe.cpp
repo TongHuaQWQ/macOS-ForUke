@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The Xiaomi Pad 7 (uke, SM7675) keyboard cover (boot argument keyboard=1): keyboard and touchpad behind the Nanosic WN8030
+// controller (Wn8030.h) on QUP0 SE3 (qupv3_se3_i2c, 0x00a8c000, client 0x4c).
+// Verified devicetree facts (device/dt/live-runtime.dtb, gcc-cliffs.c, pinctrl-cliffs.c):
+//   - I2C bus: QUP0 SE3 @ 0x00a8c000 (size 0x4000), GIC SPI 356 (INTID 388), SDA GPIO 12 / SCL GPIO 13 (qup0_se3, func 1, no pull)
+//   - Control GPIOs: status GPIO 128, sleep GPIO 98 (active low), reset GPIO 127 (active low), irq GPIO 116 (rising edge, TLMM SPI 208)
+//   - TLMM INTR_CFG target bit on SM7675 (Cliffs) is bit 8 (TB_TLMM_INTR_TARGET_BIT = 8, APPS = 3)
+//   - Supplies via apps RSC TCS 2 (under AppsSmmuLock): vreg_l23b_1p8 (ldob23, 1800 mV dvdd) and vreg_l22b_3p3 (ldob22, 3300 mV vdd)
+//   - GCC QUP0 wrap0 vote reg 0x52008: bits 18 (core_2x), 19 (core), 20 (m_ahb), 21 (s_ahb), 25 (s3);
+//     halt regs 0x23018, 0x23008, 0x23000, 0x23004, 0x18284; plain RCG2 0x18290 (programmed to 19.2 MHz TCXO, clk_sel = 0)
+//   - Hall sensors on uke are SMP2P (mi_hall_lid / mi_hall_table), not TLMM GPIO 171/172; lid/tablet stay false (open).
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSSharedPtr.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+#include <string.h>
+#include "AppsSmmuLock.h"
+#include "KeyboardService.h"
+extern "C" {
+#include "GeniI2c.h"
+#include "Wn8030.h"
+#include <QcomRpmh.h>
+#include "TouchBoard.h"
+#include "KeyboardTrace.h"
+}
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
+extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
+extern "C" IOService *sheng_keyboard_cover_allocate(void);
+extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
+extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
+extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void *);
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
+// The controller's RAM image, generated at build time from work/firmware/nanosic/MCU_Upgrade.bin (or empty stub if absent).
+extern "C" const uint8_t native_keyboard_firmware[];
+extern "C" const uint32_t native_keyboard_firmware_size;
+
+// [0] stage (1..7; negative: the step that failed), [1] the failure's detail, [2] engine: protocol << 24 | clock config,
+// [3] boot ROM id | state << 8 | state after the header << 16 | state after verify << 24, [4] ms to load the image, [5] controller
+// interrupts, [6] frames read, [7] keyboard | consumer << 8 | touchpad << 16 reports passed (low 8 bits each), [8] attached (1/0) |
+// attaches << 8 | HID devices that failed to start << 24, [9] lid closed | tablet mode << 1 | hall interrupts << 8, [10] input enabled,
+// [11] I2C failures, [12] engine interrupts, [13] last I2C error | its M_IRQ status << 8, [14] commands sent, [15] authentication
+// requests | other frames << 16, [16] touching palms sent as lifted
+extern "C" {volatile int32_t native_keyboard_stats[17];}
+extern "C" {volatile uint32_t native_keyboard_lid_closed;}
+extern "C" {volatile int32_t native_keyboard_accel[4];}
+extern "C" {volatile int32_t native_keyboard_touch_range[4] = {-1, -1, -1, -1};}
+
+namespace {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#define KEYBOARD_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define KEYBOARD_CONST
+#endif
+static const char kCoverLog[] KEYBOARD_CONST = "uke keyboard: cover %s; frame %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x; before it %s, ms since a frame %d, "
+          "input %d, accelerometer %d; frames %d, controller interrupts %d, i2c failures %d, last i2c error 0x%x, auth %d, attaches %d, "
+          "reloads %u\n";
+static const char kKeepAwakeFailureLog[] KEYBOARD_CONST = "uke keyboard: keep-awake command failed, waking the controller (i2c failures %d, last i2c error 0x%x)\n";
+static const char kControllerReloadLog[] KEYBOARD_CONST = "uke keyboard: controller reload %u (read failures %u, command failures %u, i2c failures %d, last i2c error 0x%x, "
+              "frames %d)\n";
+static const char kControllerReloadResultLog[] KEYBOARD_CONST = "uke keyboard: controller reload %u %s (stage %d, detail %d)\n";
+#undef KEYBOARD_CONST
+
+// SM7675 (Cliffs) / uke hardware constants (verified from live-runtime.dtb + gcc-cliffs.c + pinctrl-cliffs.c).
+constexpr uint64_t kGcc = TB_GCC_BASE, kTlmm = TB_TLMM_BASE, kSe = 0x00a8c000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;
+constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;
+// QUP0 wrap0 branch votes in 0x52008: core_2x(18), core(19), m_ahb(20), s_ahb(21), s3(25).
+constexpr uint32_t kVote = TB_GCC_VOTE_ENABLE;
+constexpr uint32_t kVoteBits = TB_VOTE_WRAP0_CORE_2X | TB_VOTE_WRAP0_CORE | TB_VOTE_WRAP0_M_AHB | TB_VOTE_WRAP0_S_AHB | (1u << 25);
+constexpr uint32_t kHalts[] = {TB_HALT_CORE_2X, TB_HALT_CORE, TB_HALT_M_AHB, TB_HALT_S_AHB, 0x18284};
+constexpr uint32_t kRcg = 0x18290;        // gcc_qupv3_wrap0_s3_clk_src (plain RCG2, NOT DFS)
+constexpr uint32_t kSeIntid = 32 + 356;   // qupv3_se3_i2c SPI 356 (0x164)
+constexpr uint32_t kTlmmIntid = TB_TLMM_INTID;
+constexpr unsigned kStatusPin = 128, kSleepPin = 98, kResetPin = 127, kSdaPin = 12, kSclPin = 13, kIrqPin = 116;
+// TLMM per pin (pinctrl-cliffs.c): CTL bits 1:0 pull (1 down, 3 up), 5:2 function, 8:6 drive, 9 output enable; IO bit 0 in, bit 1 out;
+// INTR_CFG bit 0 enable, 1 polarity, 3:2 detection (1 rising, 3 both), 4 raw status, 10:8 target (3 APPS);
+// INTR_STATUS bit 0, acknowledged with 0.
+constexpr uint32_t kCtl = 0x0, kIo = 0x4, kIntrCfg = 0x8, kIntrStatus = 0xc;
+
+struct Region {OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0;};
+bool mapRegion(uint64_t phys, uint64_t length, Region &region) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(phys, length);
+    if (!memory) return false;
+    region.keep = OSSharedPtr<IOMemoryMap>(memory->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    memory->release();
+    region.va = region.keep ? static_cast<uintptr_t>(region.keep->getVirtualAddress()) : 0;
+    return region.va != 0;
+}
+uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
+void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
+    *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+uint32_t ioRd(void *ctx, uint32_t reg) {return rd32(reinterpret_cast<uintptr_t>(ctx), reg);}
+void ioWr(void *ctx, uint32_t reg, uint32_t value) {wr32(reinterpret_cast<uintptr_t>(ctx), reg, value);}
+uint64_t nowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
+uint64_t deadlineMs(uint32_t ms) {uint64_t d; clock_interval_to_deadline(ms, kMillisecondScale, &d); return d;}
+void stage(int step) {native_keyboard_stats[0] = step;}
+bool fail(int step, int32_t detail) {
+    native_keyboard_stats[1] = detail;
+    native_keyboard_stats[0] = -step;
+    IOLog("UKE KB: fail stage=%d detail=%d (0x%x) eng=0x%x rom=0x%x i2cerr=0x%x\n",
+          step, detail, (unsigned)detail, (unsigned)native_keyboard_stats[2],
+          (unsigned)native_keyboard_stats[3], (unsigned)native_keyboard_stats[13]);
+    return false;
+}
+void bump(unsigned index, int32_t by = 1) {native_keyboard_stats[index] = native_keyboard_stats[index] + by;}
+
+struct Keyboard {
+    Region gcc18, gcc23, gccVote, se;
+    Region pin[6];
+    GeniI2c bus;
+    IOSimpleLock *busLock;
+    uint32_t khz;
+    uint8_t backlight;
+    // Interrupt state: written by the handlers, read by the thread.
+    volatile int busResult;
+    volatile uint32_t mcuIrqs;
+    volatile uint32_t capsWanted, capsRequests;
+    // Thread state.
+    uint32_t capsSeen;
+    bool attached, inputEnabled, caps;
+    KeyboardService service;
+    IOService *hid;
+    bool classRegistered;
+    uint8_t frame[WN8030_FRAME_BYTES];
+    uint8_t command[1 + WN8030_DATA_COMMAND_BYTES];
+    kb_trace trace;
+    uint32_t reloads;
+};
+Keyboard *gKb;
+volatile uint32_t gWake;      // the thread's event
+volatile uint32_t gBusWake;   // a transfer ended
+
+enum PinIndex {PinStatus, PinSleep, PinReset, PinSda, PinScl, PinIrq};
+constexpr unsigned kPins[] = {kStatusPin, kSleepPin, kResetPin, kSdaPin, kSclPin, kIrqPin};
+constexpr PinIndex kBusPins[] = {PinSda, PinScl};
+uintptr_t pin(PinIndex i) {return gKb->pin[i].va;}
+void setOutput(PinIndex i, bool high) {wr32(pin(i), kIo, high ? 2u : 0u);}
+
+// The engine interrupt: the transfer core moves FIFO words and reports the end; the thread is woken only then.
+void busIrq(void *) {
+    Keyboard *kb = gKb;
+    IOSimpleLockLock(kb->busLock);
+    const int result = geni_i2c_poll(&kb->bus);
+    if (result != GeniPending) __atomic_store_n(&kb->busResult, result, __ATOMIC_RELEASE);
+    IOSimpleLockUnlock(kb->busLock);
+    bump(12);
+    if (result != GeniPending) thread_wakeup((event_t)&gBusWake);
+}
+
+// The shared TLMM summary interrupt: this driver's IRQ pin (GPIO 116) only.
+void tlmmIrq(void *) {
+    Keyboard *kb = gKb;
+    if (rd32(pin(PinIrq), kIntrStatus) & 1u) {
+        wr32(pin(PinIrq), kIntrStatus, 0);
+        __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gWake);
+    }
+}
+
+template <typename Start> int transfer(Start start, uint32_t bytes) {
+    Keyboard *kb = gKb;
+    const uint32_t ms = 10 + bytes * 9 * 2 / kb->khz;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(kb->busLock);
+    kb->busResult = GeniPending;
+    const int started = start(&kb->bus);
+    IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
+    if (started) {bump(11); return GeniFailed;}
+    int result = GeniPending;
+    for (unsigned step = 0; step < 4 && result == GeniPending; ++step) {
+        const uint64_t deadline = deadlineMs(ms);
+        wait_result_t waited = THREAD_AWAKENED;
+        while ((result = __atomic_load_n(&kb->busResult, __ATOMIC_ACQUIRE)) == GeniPending && waited != THREAD_TIMED_OUT) {
+            assert_wait_deadline((event_t)&gBusWake, THREAD_UNINT, deadline);
+            if ((result = __atomic_load_n(&kb->busResult, __ATOMIC_ACQUIRE)) != GeniPending) {clear_wait(current_thread(), THREAD_AWAKENED); break;}
+            waited = thread_block(THREAD_CONTINUE_NULL);
+        }
+        if (result != GeniPending) break;
+        state = IOSimpleLockLockDisableInterrupt(kb->busLock);
+        result = __atomic_load_n(&kb->busResult, __ATOMIC_ACQUIRE);
+        if (result == GeniPending) result = geni_i2c_timeout(&kb->bus);
+        IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
+    }
+    if (result != GeniDone) {
+        bump(11);
+        native_keyboard_stats[13] = (int32_t)(kb->bus.error | (kb->bus.error_status << 8));
+    }
+    return result == GeniPending ? GeniFailed : result;
+}
+
+bool romWrite(uint8_t value) {
+    return transfer([value](GeniI2c *g) {return geni_i2c_start_write(g, WN8030_REG_WRITE, value);}, 2) == GeniDone;
+}
+int romRead() {
+    if (transfer([](GeniI2c *g) {return geni_i2c_start_read(g, WN8030_REG_WRITE);}, 2) != GeniDone) return -1;
+    return gKb->bus.data;
+}
+int romState() {return romWrite(WN8030_ROM_STATE) ? romRead() : -1;}
+bool writeBuffer(const uint8_t *bytes, uint32_t length) {
+    return transfer([bytes, length](GeniI2c *g) {return geni_i2c_start_write_buffer(g, bytes, length);}, length) == GeniDone;
+}
+bool readFrame() {
+    static const uint8_t reg = WN8030_REG_READ;
+    uint8_t *frame = gKb->frame;
+    return transfer([frame](GeniI2c *g) {return geni_i2c_start_read_buffer(g, &reg, 1, frame, WN8030_FRAME_BYTES);},
+                    1 + WN8030_FRAME_BYTES) == GeniDone;
+}
+bool control(uint8_t command, uint8_t value) {
+    uint8_t out[1 + WN8030_COMMAND_BYTES];
+    const uint32_t n = wn8030_control(out, command, &value, 1);
+    const bool ok = n && writeBuffer(out, n);
+    if (ok) bump(14);
+    return ok;
+}
+
+bool setupPins() {
+    for (unsigned i = 0; i < sizeof kPins / sizeof *kPins; ++i)
+        if (!mapRegion(kTlmm + tb_tlmm_ctl(kPins[i]), 0x1000, gKb->pin[i])) return fail(1, (int32_t)kPins[i]);
+    // IRQ pin interrupt off until armed.
+    wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) & ~1u);
+    setOutput(PinReset, false); wr32(pin(PinReset), kCtl, 1u << 9);           // output low, no pull, 2 mA
+    setOutput(PinSleep, false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // output low, pull-down
+    wr32(pin(PinStatus), kCtl, 0);                                            // input, no pull
+    wr32(pin(PinIrq), kCtl, rd32(pin(PinIrq), kCtl) & 3u);                    // input, pull as found
+    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 1u << 2);                  // qup0_se3 (func 1), no pull, 2 mA
+    return true;
+}
+
+// The two supplies on uke: ldob23 (1800 mV dvdd) and ldob22 (3300 mV vdd) via apps RSC TCS 2 under AppsSmmuLock.
+bool setupRails() {
+    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
+    if (!copy.bytes) return fail(2, -12);
+    Region db, rsc;
+    if (!mapRegion(kCmdDb, kCmdDbSize, db) || !mapRegion(kRsc, 0x10000, rsc)) return fail(2, -12);
+    for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd32(db.va, i); memcpy(copy.bytes + i, &w, 4);}
+    const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob23", 1800}, {"ldob22", 3300}};
+    QcomRpmhResource res[2];
+    for (unsigned i = 0; i < 2; ++i) if (qcom_cmd_db_find(copy.bytes, kCmdDbSize, rails[i].name, &res[i])) return fail(2, 0x100 + (int32_t)i);
+    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
+    AppsSmmuLock tcsOwner;
+    if (!tcsOwner.ready()) return fail(2, -16);
+    auto send = [&](uint32_t address, uint32_t value) {
+        QcomRpmhWrite writes[16];
+        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, &address, &value, 1, writes, 16);
+        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
+        IOSleep(2);
+        const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        send(res[i].address + 8, 7);
+        send(res[i].address, rails[i].millivolts);
+        send(res[i].address + 4, 1);
+    }
+    return true;
+}
+
+bool setupClocks() {
+    Keyboard *kb = gKb;
+    if (!mapRegion(kGcc + 0x18000, 0x1000, kb->gcc18) ||
+        !mapRegion(kGcc + 0x23000, 0x1000, kb->gcc23) ||
+        !mapRegion(kGcc + 0x52000, 0x1000, kb->gccVote)) return fail(3, -12);
+    // Program plain RCG2 gcc_qupv3_wrap0_s3_clk_src (0x18290) to 19.2 MHz TCXO undivided (same pattern as TouchProbe.cpp).
+    const uintptr_t rcg = kb->gcc18.va + (kRcg & 0xfff);
+    wr32(rcg, TB_RCG_M, 0);
+    wr32(rcg, TB_RCG_N, 0);
+    wr32(rcg, TB_RCG_D, 0);
+    wr32(rcg, TB_RCG_CFG, tb_rcg_cfg(TB_RCG_SRC_TCXO, 1, 0));
+    wr32(rcg, TB_RCG_CMD, 1u);
+    for (unsigned i = 0; i < 2000 && (rd32(rcg, TB_RCG_CMD) & 1u); ++i) IODelay(10);
+    if (rd32(rcg, TB_RCG_CMD) & 1u) return fail(3, -110);
+    if (tb_rcg_hz(rd32(rcg, TB_RCG_CFG), rd32(rcg, TB_RCG_M), rd32(rcg, TB_RCG_N)) != TB_SCLK_HZ) return fail(3, -22);
+    // Vote QUP0 wrap0 core_2x, core, m_ahb, s_ahb, s3 in 0x52008.
+    wr32(kb->gccVote.va, kVote & 0xfff, rd32(kb->gccVote.va, kVote & 0xfff) | kVoteBits);
+    for (unsigned i = 0; i < 2000; ++i) {
+        bool running = true;
+        for (uint32_t reg : kHalts) {
+            const uint32_t v = rd32((reg >> 12) == 0x18 ? kb->gcc18.va : kb->gcc23.va, reg & 0xfff);
+            if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) running = false;
+        }
+        if (running) return true;
+        IODelay(10);
+    }
+    return fail(3, -60);   // never touch an engine without running clocks
+}
+
+// Configure GENI QUP0 SE3 I2C from the 19.2 MHz TCXO RCG (clk_sel = 0):
+// 100 kHz divider 7, high 10, low 12, cycle 26; 400 kHz 2, 5, 11, 22; 1 MHz 1, 2, 8, 18.
+bool setupBus() {
+    Keyboard *kb = gKb;
+    if (!mapRegion(kSe, TB_SE_SIZE, kb->se)) return fail(3, -12);
+    const uintptr_t se = kb->se.va;
+    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xff;
+    native_keyboard_stats[2] = (int32_t)(proto << 24 | (rd32(se, GENI_CLK_CFG) & 0xffffff));
+    if (proto != GENI_PROTO_I2C) return fail(3, (int32_t)(0x200 | proto));
+    const uint32_t divider = kb->khz == 1000 ? 1 : kb->khz == 400 ? 2 : 7;
+    const uint32_t counters = kb->khz == 1000 ? (2u << 20 | 8u << 10 | 18u) : kb->khz == 400 ? (5u << 20 | 11u << 10 | 22u)
+                                                                                             : (10u << 20 | 12u << 10 | 26u);
+    wr32(se, 0x28, rd32(se, 0x28) | 0x7fu);             // clock gating controls on
+    wr32(se, 0xe30, rd32(se, 0xe30) | 0xfu);            // DMA clock gating controls on
+    wr32(se, 0x24, 0x7fu);                              // default output control
+    wr32(se, 0x20, 1u);                                 // force default
+    wr32(se, 0xe18, 0);                                 // no GSI events
+    wr32(se, 0x7c, 0);                                  // clk_sel = 0 (plain RCG2 output)
+    wr32(se, GENI_CLK_CFG, divider << 4 | 1u);
+    wr32(se, GENI_SCL_COUNTERS, counters);
+    const GeniIo io = {ioRd, ioWr, reinterpret_cast<void *>(se)};
+    uint32_t config = 0;
+    if (geni_i2c_prepare(&kb->bus, &io, WN8030_ADDRESS, &config)) return fail(3, (int32_t)config);
+    native_keyboard_stats[2] = (int32_t)config;
+    return true;
+}
+
+bool setupInterrupts() {
+    if (!armcpu_spi_attach || !armcpu_spi_share) return fail(4, -78);
+    int rc = 0;
+    for (unsigned tries = 0;; ++tries) {
+        rc = armcpu_spi_attach(kSeIntid, false, busIrq, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnNotReady || tries == 240) break;
+        IOSleep(250);
+    }
+    if (rc) return fail(4, rc);
+    // SM7675 (Cliffs) TLMM INTR_CFG: target field is bits 10:8 (TB_TLMM_INTR_TARGET_BIT = 8, APPS = 3).
+    uint32_t cfg = rd32(pin(PinIrq), kIntrCfg) & ~((7u << TB_TLMM_INTR_TARGET_BIT) | (3u << 2) | (1u << 1) | 1u);
+    cfg |= (TB_TLMM_INTR_TARGET_APPS << TB_TLMM_INTR_TARGET_BIT) | (1u << 2) | (1u << 1) | (1u << 4);   // APPS, rising edge, raw status
+    wr32(pin(PinIrq), kIntrCfg, cfg);
+    wr32(pin(PinIrq), kIntrStatus, 0);
+    rc = armcpu_spi_share(kTlmmIntid, tlmmIrq, nullptr);
+    if (rc) return fail(4, 0x1000 | rc);
+    wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) | 1u);
+    return true;
+}
+
+bool powerOn() {
+    setOutput(PinSleep, false);
+    setOutput(PinReset, false);
+    IOSleep(10);                       // supplies settle with the controller in reset
+    setOutput(PinReset, true);
+    IOSleep(20);                       // the boot ROM starts
+    setOutput(PinSleep, true);
+    IOSleep(5);
+    if (!romWrite(WN8030_ROM_ID)) return fail(5, 1);
+    const int id = romRead();
+    const int state = romState();
+    native_keyboard_stats[3] = (id & 0xff) | (state & 0xff) << 8;
+    if (id != (int)WN8030_BOOT_ID) return fail(5, id);
+    if (state != Wn8030RomIdle) return fail(5, 0x100 | state);
+    return true;
+}
+
+bool loadImage() {
+    Keyboard *kb = gKb;
+    const uint64_t start = nowMs();
+    uint32_t code = 0;
+    const int checked = wn8030_image_check(native_keyboard_firmware, native_keyboard_firmware_size, &code);
+    if (checked) return fail(6, checked);
+    uint32_t n = wn8030_header_command(kb->command, native_keyboard_firmware, code);
+    if (!writeBuffer(kb->command, n)) return fail(6, -10);
+    const int header = romState();
+    native_keyboard_stats[3] |= (header & 0xff) << 16;
+    if (header != Wn8030RomHeader) return fail(6, 0x100 | (header & 0xff));
+    for (uint32_t offset = 0, next = 0; offset < code; offset = next) {
+        n = wn8030_data_command(kb->command, native_keyboard_firmware, code, offset, &next);
+        if (!n || !writeBuffer(kb->command, n)) return fail(6, (int32_t)(0x10000 | offset));
+    }
+    if (!romWrite(WN8030_ROM_VERIFY)) return fail(6, -11);
+    IOSleep(10);
+    const int verified = romState();
+    native_keyboard_stats[3] |= (verified & 0xff) << 24;
+    if (verified != Wn8030RomVerified) return fail(6, 0x200 | (verified & 0xff));
+    kb->service.seen = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);
+    if (!romWrite(WN8030_ROM_BOOT)) return fail(6, -12);
+    IOSleep(50);
+    native_keyboard_stats[4] = (int32_t)(nowMs() - start);
+    return true;
+}
+
+bool registerClass() {
+    Keyboard *kb = gKb;
+    if (kb->classRegistered) return true;
+    if (OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily")) return false;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) return false;
+    sheng_keyboard_cover_static_init();
+    if (OSMetaClass::postModLoad(handle)) return false;
+    kb->classRegistered = true;
+    return true;
+}
+
+void ledRequest(void *, uint8_t caps) {
+    Keyboard *kb = gKb;
+    __atomic_store_n(&kb->capsWanted, caps ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&kb->capsRequests, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+}
+
+IOService *createHid() {
+    if (!registerClass()) return nullptr;
+    OSDictionary *match = IOService::serviceMatching("IOHIDResource");
+    IOService *resource = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
+    IOService *device = resource ? sheng_keyboard_cover_allocate() : nullptr;
+    bool started = false, attached = false;
+    if (device && device->init()) {
+        attached = device->attach(resource);
+        started = attached && device->start(resource);
+    }
+    if (!started && device) {
+        if (attached) device->detach(resource);
+        OSSafeReleaseNULL(device);
+    }
+    OSSafeReleaseNULL(resource);
+    OSSafeReleaseNULL(match);
+    return device;
+}
+
+void releaseInputs() {
+    uint8_t keyboard[WN8030_KEYBOARD_REPORT], consumer[WN8030_CONSUMER_REPORT], touchpad[WN8030_TOUCHPAD_REPORT];
+    wn8030_release_reports(keyboard, consumer, touchpad);
+    IOService *hid = gKb->hid;
+    if (!hid) return;
+    sheng_keyboard_cover_input(hid, keyboard, sizeof keyboard);
+    sheng_keyboard_cover_input(hid, consumer, sizeof consumer);
+    sheng_keyboard_cover_input(hid, touchpad, sizeof touchpad);
+}
+
+bool applyInputState() {
+    Keyboard *kb = gKb;
+    if (!kb->attached) return true;
+    const bool on = kb->inputEnabled;
+    bool ok = control(WN8030_CMD_TOUCHPAD, on ? 1 : 0);
+    ok = control(WN8030_CMD_INDICATOR, on && kb->caps ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF) && ok;
+    ok = control(WN8030_CMD_INDICATOR, WN8030_LED_MIC_OFF) && ok;
+    ok = control(WN8030_CMD_BACKLIGHT, on ? kb->backlight : 0) && ok;
+    return ok;
+}
+
+void attachCover() {
+    Keyboard *kb = gKb;
+    kb->attached = true;
+    kb->caps = false;
+    kb->service.statePending = true;
+    kb->hid = createHid();
+    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+    else bump(8, 1 << 24);
+    kb->service.keepalive = nowMs();
+    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;
+}
+
+void detachCover() {
+    Keyboard *kb = gKb;
+    kb->attached = false;
+    kb->service.statePending = false;
+    if (IOService *hid = kb->hid) {
+        kb->hid = nullptr;
+        hid->terminate();
+        hid->release();
+    }
+    native_keyboard_stats[8] = native_keyboard_stats[8] & ~0xff;
+}
+
+kb_trace_kind traceKind(int kind) {
+    switch (kind) {
+    case Wn8030Keyboard: return KbTraceKeyboard;
+    case Wn8030Consumer: return KbTraceConsumer;
+    case Wn8030Touchpad: return KbTraceTouchpad;
+    case Wn8030Attach: return KbTraceAttach;
+    case Wn8030Accel: return KbTraceAccel;
+    case Wn8030AuthRequest: case Wn8030AuthInit: case Wn8030AuthChallenge: return KbTraceAuth;
+    case Wn8030Invalid: return KbTraceInvalid;
+    default: return KbTraceOther;
+    }
+}
+
+void logAttach(const char *what, uint32_t now) {
+    Keyboard *kb = gKb;
+    kb_trace_summary s;
+    kb_trace_summarize(&kb->trace, now, &s);
+    const uint8_t *b = kb->frame;
+    const int32_t *k = const_cast<const int32_t *>(native_keyboard_stats);
+    IOLog(kCoverLog, what, b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16], s.kinds,
+          (int32_t)s.since_any, (int32_t)s.since_input, (int32_t)s.since_accel, k[6], k[5], k[11], k[13], k[15] & 0xffff,
+          (k[8] >> 8) & 0xffff, kb->reloads);
+}
+
+bool handleFrame() {
+    Keyboard *kb = gKb;
+    if (!readFrame()) return false;
+    bump(6);
+    Wn8030Frame f;
+    const int kind = wn8030_parse(kb->frame, &f);
+    const uint32_t now = static_cast<uint32_t>(nowMs());
+    if (kind == Wn8030Attach) {
+        if (f.attached == 1 && !kb->attached) logAttach("attached", now);
+        else if (f.attached == 0 && kb->attached) logAttach("detached", now);
+        else if (f.attached < 0) logAttach("changing", now);
+    }
+    kb_trace_push(&kb->trace, now, traceKind(kind));
+    switch (kind) {
+    case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
+        if (kb->hid && kb->inputEnabled) {
+            uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
+            if (f.kind == Wn8030Touchpad) {
+                for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
+                    const uint8_t *finger = f.report + 2 + 6 * i;
+                    if (!(finger[0] & 1u)) continue;
+                    const int32_t x = finger[2] | finger[3] << 8, y = finger[4] | finger[5] << 8;
+                    volatile int32_t *r = native_keyboard_touch_range;
+                    if (r[0] < 0 || x < r[0]) r[0] = x;
+                    if (x > r[1]) r[1] = x;
+                    if (r[2] < 0 || y < r[2]) r[2] = y;
+                    if (y > r[3]) r[3] = y;
+                }
+                bump(16, (int32_t)wn8030_touchpad_report(f.report, touchpad));
+            }
+            sheng_keyboard_cover_input(kb->hid, f.kind == Wn8030Touchpad ? touchpad : f.report, f.length);
+            bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);
+        }
+        break;
+    case Wn8030Attach:
+        if (f.attached == 1 && !kb->attached) attachCover();
+        else if (f.attached == 0 && kb->attached) detachCover();
+        break;
+    case Wn8030Accel:
+        native_keyboard_accel[0] = f.x; native_keyboard_accel[1] = f.y; native_keyboard_accel[2] = f.z;
+        native_keyboard_accel[3] = native_keyboard_accel[3] + 1;
+        break;
+    case Wn8030AuthRequest: case Wn8030AuthInit: case Wn8030AuthChallenge:
+        bump(15);
+        break;
+    case Wn8030Invalid: break;
+    default: bump(15, 0x10000); break;
+    }
+    return true;
+}
+
+bool recoverController() {
+    Keyboard *kb = gKb;
+    releaseInputs();
+    setOutput(PinSleep, false);
+    setOutput(PinReset, false);
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(kb->busLock);
+    wr32(kb->se.va, GENI_M_IRQ_EN, 0);
+    wr32(kb->se.va, GENI_TX_WATERMARK, 0);
+    if (rd32(kb->se.va, 0x40) & 1u) wr32(kb->se.va, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+    IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
+    for (unsigned i = 0; i < 20 && (rd32(kb->se.va, 0x40) & 1u); ++i) IOSleep(1);
+    if (rd32(kb->se.va, 0x40) & 1u) return false;
+    const GeniIo io = {ioRd, ioWr, reinterpret_cast<void *>(kb->se.va)};
+    uint32_t config = 0;
+    state = IOSimpleLockLockDisableInterrupt(kb->busLock);
+    const int prepared = geni_i2c_prepare(&kb->bus, &io, WN8030_ADDRESS, &config);
+    IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
+    if (prepared || !powerOn() || !loadImage()) return false;
+    stage(7);
+    return true;
+}
+
+struct KeyboardIO {
+    uint64_t now() const {return nowMs();}
+    uint32_t irqs() const {return __atomic_load_n(&gKb->mcuIrqs, __ATOMIC_ACQUIRE);}
+    bool attached() const {return gKb->attached;}
+    bool read() const {return handleFrame();}
+    void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
+    bool power() const {setOutput(PinSleep, true); return control(WN8030_CMD_KEYBOARD_POWER, 1);}
+    bool apply() const {return applyInputState();}
+    void release() const {releaseInputs();}
+    void wake() const {
+        IOLog(kKeepAwakeFailureLog, native_keyboard_stats[11], native_keyboard_stats[13]);
+        setOutput(PinSleep, false); IOSleep(10);
+        setOutput(PinSleep, true); IOSleep(25);
+    }
+    bool recover() const {
+        Keyboard *kb = gKb;
+        ++kb->reloads;
+        IOLog(kControllerReloadLog, kb->reloads, kb->service.readFailures, kb->service.controlFailures, native_keyboard_stats[11],
+              native_keyboard_stats[13], native_keyboard_stats[6]);
+        const bool ok = recoverController();
+        IOLog(kControllerReloadResultLog, kb->reloads, ok ? "done" : "failed",
+              native_keyboard_stats[0], native_keyboard_stats[1]);
+        return ok;
+    }
+};
+
+void serve() {
+    Keyboard *kb = gKb;
+    KeyboardIO io;
+    kb->service.keepalive = nowMs() + KeyboardService::keepaliveMs;
+    for (;;) {
+        const uint32_t requests = __atomic_load_n(&kb->capsRequests, __ATOMIC_ACQUIRE);
+        if (requests != kb->capsSeen) {
+            kb->capsSeen = requests;
+            kb->caps = __atomic_load_n(&kb->capsWanted, __ATOMIC_ACQUIRE) != 0;
+            kb->service.statePending = kb->attached;
+        }
+        kb->service.step(io);
+        const uint64_t due = kb->service.deadline(nowMs(), io.irqs());
+        const uint64_t current = nowMs();
+        assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
+        if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||
+            kb->capsSeen != __atomic_load_n(&kb->capsRequests, __ATOMIC_ACQUIRE))
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+void keyboardThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "keyboard");
+    Keyboard *kb = gKb;
+    IOLog("UKE KB: start khz=%u fw=%u\n", kb->khz, (unsigned)native_keyboard_firmware_size);
+    stage(1);
+    if (!setupPins()) return;
+    stage(2);
+    if (!setupRails()) return;
+    stage(3);
+    if (!setupClocks() || !setupBus()) return;
+    stage(4);
+    if (!setupInterrupts()) return;
+    kb->inputEnabled = true;
+    native_keyboard_stats[9] = 0;
+    native_keyboard_stats[10] = 1;
+    __atomic_store_n(&native_keyboard_lid_closed, 0u, __ATOMIC_RELEASE);
+    stage(5);
+    if (!powerOn()) return;
+    stage(6);
+    if (!loadImage()) return;
+    sheng_keyboard_cover_output_sink(ledRequest, nullptr);
+    stage(7);
+    IOLog("UKE KB: ready stage=7 load_ms=%d rom=0x%x cfg=0x%x\n",
+          native_keyboard_stats[4], (unsigned)native_keyboard_stats[3], (unsigned)native_keyboard_stats[2]);
+    serve();
+}
+}  // namespace
+
+extern "C" void sheng_keyboard_probe(void) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("keyboard", &enabled, sizeof enabled) || enabled != 1 || gKb) return;
+    Keyboard *kb = static_cast<Keyboard *>(IOMallocType(Keyboard));
+    if (!kb) {fail(8, -12); return;}
+    bzero(kb, sizeof *kb);
+    kb->busLock = IOSimpleLockAlloc();
+    if (!kb->busLock) {IOFreeType(kb, Keyboard); fail(8, -12); return;}
+    unsigned khz = 1000, backlight = 0;
+    PE_parse_boot_argn("keyboard-khz", &khz, sizeof khz);
+    uint32_t lone = 0;
+    if (PE_parse_boot_argn("keyboard-lone", &lone, sizeof lone)) wn8030_keep_lone_contact = lone == 1;
+    PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
+    kb->khz = khz == 100 || khz == 400 ? khz : 1000;
+    kb->backlight = static_cast<uint8_t>(backlight > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : backlight);
+    gKb = kb;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(keyboardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    else fail(8, -12);
+}

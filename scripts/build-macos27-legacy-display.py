@@ -574,19 +574,33 @@ if hid_abi_path.is_file():
                 ('-I', str(hid_inc), '-idirafter', f'{macsdk}/usr/include',
                  '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
                  '-DNATIVE_HID_SOURCE_API=1', '-Wno-unused-private-field', '-Wno-deprecated-declarations'))
-    hid_raw = (HID_OUT / 'NativeHidInput.o').read_bytes()
-    hid_found = object_symbols(hid_raw)
+    kb_enabled = (KITS / 'KeyboardCover.cpp').is_file() and (KITS / 'KeyboardProbe.cpp').is_file()
+    hid_objects = [HID_OUT / 'NativeHidInput.o']
+    if kb_enabled:
+        compile_cpp(KITS / 'KeyboardCover.cpp', HID_OUT / 'KeyboardCover.o',
+                    ('-I', str(hid_inc), '-I', str(KITS), '-idirafter', f'{macsdk}/usr/include',
+                     '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+                     '-DXNU_TARGET_OS_OSX=1', '-DNATIVE_HID_SOURCE_API=1',
+                     '-Wno-unused-private-field', '-Wno-deprecated-declarations'))
+        hid_objects.append(HID_OUT / 'KeyboardCover.o')
     hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
     by_div = {}
     for idx, (_, div) in enumerate(hid_slots):
         by_div.setdefault(div, []).append(idx)
-    hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    hid_vtables_all = []
     slot_of = {}
-    for vt_name in hid_vtables:
-        for idx, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
-            if entry and '11IOHIDDevice' in entry[0]:
-                require(slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in every owned vtable')
-    for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+    hid_undefined = set()
+    for hid_obj in hid_objects:
+        hid_raw = hid_obj.read_bytes()
+        hid_found = object_symbols(hid_raw)
+        obj_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+        hid_vtables_all.extend(obj_vtables)
+        for vt_name in obj_vtables:
+            for idx, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+                if entry and '11IOHIDDevice' in entry[0]:
+                    require(slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in every owned vtable')
+        hid_undefined.update(n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n)
+    for name in sorted(hid_undefined - set(hid_bindings)):
         if name in slot_of:
             slot = slot_of[name]
         else:
@@ -595,15 +609,19 @@ if hid_abi_path.is_file():
             slot = matches[0]
         require(slot not in hid_pure, f'{name}: not an abstract original slot')
         hid_bindings[name] = hid_slots[slot][0] + slide
-    for vt_name in hid_vtables:
-        entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
-        require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
-        for idx, (name, word) in enumerate(entries):
-            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[idx][1],
-                    f'{vt_name} slot {idx} ({name}) signed with the original diversity {hid_slots[idx][1]:#x}')
-            if '11IOHIDDevice' in name:
-                require(hid_bindings.get(name) == hid_slots[idx][0] + slide,
-                        f'{vt_name} slot {idx} ({name}) is the original entry')
+    for hid_obj in hid_objects:
+        hid_raw = hid_obj.read_bytes()
+        hid_found = object_symbols(hid_raw)
+        for vt_name in [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]:
+            entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+            require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
+            for idx, (name, word) in enumerate(entries):
+                require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[idx][1],
+                        f'{vt_name} slot {idx} ({name}) signed with the original diversity {hid_slots[idx][1]:#x}')
+                if '11IOHIDDevice' in name:
+                    require(hid_bindings.get(name) == hid_slots[idx][0] + slide,
+                            f'{vt_name} slot {idx} ({name}) is the original entry')
+    hid_vtables = hid_vtables_all
     HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
     hid_text, hid_addresses = '.text\n.p2align 2\n', ''
     for name, va in sorted(hid_bindings.items()):
@@ -643,6 +661,48 @@ if hid_abi_path.is_file():
         HID_OUT / 'TouchProbe.o', HID_OUT / 'GeniSpi.o', HID_OUT / 'NvtProtocol.o',
         HID_OUT / 'NvtTouchCore.o', HID_OUT / 'NvtFirmware.o',
     ]
+    if kb_enabled:
+        kb_remoteproc = ROOT / 'kits/Sm7675Platform/remoteproc'
+        if not kb_remoteproc.is_dir():
+            kb_remoteproc = Path(KITS).resolve().parent / 'kits/Sm7675Platform/remoteproc'
+        kb_late = HID_OUT / 'KeyboardCover.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp',
+             HID_OUT / 'KeyboardCover.o', kb_late])
+        compile_cpp(KITS / 'KeyboardProbe.cpp', HID_OUT / 'KeyboardProbe.o',
+                    ('-I', str(kb_remoteproc), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1'))
+        # GeniI2c.o is already linked via libQcomDwc3.a; only compile Wn8030.c here to avoid duplicate symbols.
+        compile_c(KITS / 'Wn8030.c', HID_OUT / 'Wn8030.o', ('-I', str(KITS),))
+        kb_fw_candidates = [
+            ROOT / '.cache/firmware/nanosic/MCU_Upgrade.bin',
+            Path('/home/tonghua/Code/mcOS/work/firmware/nanosic/MCU_Upgrade.bin'),
+        ]
+        kb_fw_bin = next((p for p in kb_fw_candidates if p.is_file()), None)
+        kb_fw_bytes = kb_fw_bin.read_bytes() if kb_fw_bin else b''
+        kb_fw_c = HID_OUT / 'KeyboardFirmware.c'
+        if kb_fw_bytes:
+            hex_rows = [', '.join(f'0x{b:02x}' for b in kb_fw_bytes[i:i + 16]) for i in range(0, len(kb_fw_bytes), 16)]
+            kb_fw_c.write_text(
+                '#include <stdint.h>\n'
+                '__attribute__((section("__DATA_CONST,__const")))\n'
+                f'const uint8_t native_keyboard_firmware[{len(kb_fw_bytes)}] = {{\n  ' + ',\n  '.join(hex_rows) + '\n};\n'
+                '__attribute__((section("__DATA_CONST,__const")))\n'
+                f'const uint32_t native_keyboard_firmware_size = {len(kb_fw_bytes)}u;\n'
+            )
+        else:
+            kb_fw_c.write_text(
+                '#include <stdint.h>\n'
+                '__attribute__((section("__DATA_CONST,__const")))\n'
+                'const uint8_t native_keyboard_firmware[1] = {0};\n'
+                '__attribute__((section("__DATA_CONST,__const")))\n'
+                'const uint32_t native_keyboard_firmware_size = 0u;\n'
+            )
+        compile_c(kb_fw_c, HID_OUT / 'KeyboardFirmware.o')
+        extra_objects += [
+            kb_late, HID_OUT / 'KeyboardProbe.o',
+            HID_OUT / 'Wn8030.o', HID_OUT / 'KeyboardFirmware.o',
+        ]
+        print(f'Keyboard(WN8030/I2C): compiled KeyboardCover, KeyboardProbe, Wn8030, firmware={len(kb_fw_bytes)} B')
     print(f'HID+Touch: {len(hid_bindings)} IOHIDDevice bindings, vtables {hid_vtables} match {BUILD} diversities')
 
 # SM7675 ADSP + Battery + Charging + PMIC GLINK / UCSI (reads ADSP firmware from modem_a over UFS).

@@ -545,6 +545,8 @@ extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 extern "C" void uke_wpss_probe(void) __attribute__((weak_import));
 extern "C" void uke_usb_probe(void) __attribute__((weak_import));
 extern "C" void sheng_cpufreq_probe(void) __attribute__((weak_import));
+extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
+extern "C" volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
 namespace {
@@ -562,6 +564,13 @@ void busyReport(void *, wait_result_t) {
                   (unsigned)native_legacy_rej_reason, (unsigned)native_legacy_transfer_calls,
                   (unsigned)native_legacy_transfer_status, (unsigned long long)native_legacy_copy_n,
                   (unsigned)native_legacy_frame_count, (unsigned)native_legacy_pm_stage, (unsigned)native_legacy_pm_calls);
+            if (&native_keyboard_stats && native_keyboard_stats[0] != 0) {
+                IOLog("UKE KB STAT: stg=%d det=%d eng=0x%x rom=0x%x ms=%d irq=%d frm=%d rep=0x%x att=0x%x i2cf=%d eirq=%d err=0x%x\n",
+                      (int)native_keyboard_stats[0], (int)native_keyboard_stats[1], (unsigned)native_keyboard_stats[2],
+                      (unsigned)native_keyboard_stats[3], (int)native_keyboard_stats[4], (int)native_keyboard_stats[5],
+                      (int)native_keyboard_stats[6], (unsigned)native_keyboard_stats[7], (unsigned)native_keyboard_stats[8],
+                      (int)native_keyboard_stats[11], (int)native_keyboard_stats[12], (unsigned)native_keyboard_stats[13]);
+            }
         }
         IOService *root = IOService::getServiceRoot();
         const UInt32 busy = root ? root->getBusyState() : 0;
@@ -621,6 +630,7 @@ void native_legacy_display_late_probe(void) {
     if (uke_wpss_probe) uke_wpss_probe();
     if (uke_usb_probe) uke_usb_probe();
     if (sheng_cpufreq_probe) sheng_cpufreq_probe();
+    if (sheng_keyboard_probe) sheng_keyboard_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
