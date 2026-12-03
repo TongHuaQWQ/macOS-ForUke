@@ -1,6 +1,9 @@
 name: Build macOS 27.3 Bluetooth Helpers (BlueTool + QcaBTType0.dylib)
 
 on:
+  push:
+    branches: [bluetooth-on-macos]
+    paths: ['.github/workflows/build-macos27-bt-helpers.yml']
   workflow_dispatch:
     inputs:
       qca_bt_repo:
@@ -29,8 +32,8 @@ jobs:
 
       - name: Clone QcaBluetooth
         run: |
-          git clone "https://github.com/${{ inputs.qca_bt_repo }}.git" qca-bt
-          git -C qca-bt checkout "${{ inputs.qca_bt_ref }}"
+          git clone "https://github.com/${{ inputs.qca_bt_repo || 'Allenwdk/QcaBluetooth' }}.git" qca-bt
+          git -C qca-bt checkout "${{ inputs.qca_bt_ref || 'a84d7d3117af0e8d723ce7350d247fbec3939a25' }}"
 
       - name: Build signed BlueTool and QcaBTType0.dylib for macOS 27.3
         run: |
