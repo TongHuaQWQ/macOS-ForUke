@@ -1,0 +1,326 @@
+name: build-macos27-native-metal
+
+# Build standalone NativeMetal (Allenwdk/NativeMetal@6204e70f — NativeAdrenoMetalV2,
+# direct AIR -> NIR -> IR3 -> PM4 without metal2vulkan/Turnip) for macOS 27.3 (26C5035r, arm64e).
+
+on:
+  push:
+    branches:
+      - 'nativemetal-ci-*'
+  workflow_dispatch:
+    inputs:
+      core_commit:
+        description: 'Allenwdk/UniXNU commit'
+        required: true
+        default: 'c0d82c0a52884217aca1e56eecf35453675bf2f9'
+      native_metal_commit:
+        description: 'Allenwdk/NativeMetal commit'
+        required: true
+        default: '6204e70f0a5725962f7c753c9b52c57cff886680'
+      xcode:
+        description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
+        required: true
+        default: '26.6'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  native-metal:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode || '26.6' }}.app/Contents/Developer
+
+    steps:
+      - name: Diagnose runner environment
+        run: |
+          set -x
+          [ -d "$DEVELOPER_DIR" ] || { echo "::error::Xcode not found at $DEVELOPER_DIR; installed: $(printf '%s ' /Applications/Xcode_*.app)"; exit 1; }
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Check out Allenwdk/UniXNU at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/UniXNU
+          ref: ${{ inputs.core_commit || 'c0d82c0a52884217aca1e56eecf35453675bf2f9' }}
+          path: UniXNU
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Init NativeMetal submodule at pinned commit
+        working-directory: UniXNU
+        run: |
+          set -x
+          git submodule update --init --depth 1 drivers/NativeMetal
+          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '6204e70f0a5725962f7c753c9b52c57cff886680' }}"
+          git -C drivers/NativeMetal checkout --detach FETCH_HEAD
+          git -C drivers/NativeMetal rev-parse HEAD
+
+      - name: Install build dependencies (LLVM, bison, flex, ninja, meson, mako, pyyaml)
+        run: |
+          set -x
+          for attempt in 1 2 3; do
+            if brew install llvm bison flex ninja pkg-config; then break; fi
+            brew update --quiet || true
+            sleep $((attempt * 10))
+          done
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          python3 -m venv UniXNU/.cache/mesa-venv
+          UniXNU/.cache/mesa-venv/bin/pip install --quiet meson ninja mako pyyaml
+
+      - name: Install Rust 1.98.0 with rust-src
+        run: |
+          set -x
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0 --profile minimal --component rust-src
+          else
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          fi
+          [ -d "$HOME/.cargo/bin" ] && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if command -v brew >/dev/null 2>&1 && brew --prefix rustup >/dev/null 2>&1; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Cache Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: macos27-native-metal-v1-${{ runner.arch }}-${{ inputs.native_metal_commit || '6204e70f0a5725962f7c753c9b52c57cff886680' }}
+
+      - name: Fetch pinned Mesa source for NativeMetal NIR/IR3 compiler
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          pin = json.loads(Path('drivers/NativeMetal/manifests/mesa_pin.json').read_text())
+          commit = pin['mesa_commit']
+          mesa = Path('.cache/mesa-work')
+          mesa.mkdir(parents=True, exist_ok=True)
+          subprocess.run(['git', '-C', str(mesa), 'init', '-q'], check=True)
+          urls = [
+              'https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa',
+              'https://gitlab.freedesktop.org/mesa/mesa.git',
+          ]
+          for url in urls:
+              r = subprocess.run(['git', '-C', str(mesa), 'fetch', '--depth', '1', url, commit])
+              if r.returncode == 0:
+                  subprocess.run(['git', '-C', str(mesa), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+                  print('Fetched Mesa', commit, 'from', url)
+                  break
+          else:
+              raise SystemExit('Failed to fetch Mesa commit ' + commit)
+          PY
+
+      - name: Build NativeAdrenoMetalV2.bundle for macOS 27.3 (arm64e)
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          ROOT = Path('.').resolve()
+          BUNDLE = 'NativeAdrenoMetalV2'
+          IDENTIFIER = 'org.unixnu.NativeAdrenoMetalV2'
+          AIR_WORKER = 'NativeAdrenoShaderCacheWorker'
+          MESA_LIBS = (
+              'freedreno/ir3/libfreedreno_ir3.a',
+              'freedreno/isa/libir3encode.a',
+              'freedreno/isa/libir3decode.a',
+              'freedreno/common/libfreedreno_common.a',
+              'compiler/nir/libnir.a',
+              'compiler/isaspec/libisaspec.a',
+              'compiler/libcompiler.a',
+              'util/libmesa_util.a',
+              'c11/impl/libmesa_util_c11.a',
+              'util/libmesa_util_simd.a',
+              'util/blake3/libblake3.a',
+          )
+          PAC_SYMBOLS = (
+              'pthread_create', '_tlv_atexit', 'atexit', '__cxa_atexit',
+              '_dyld_register_func_for_add_image', '_Unwind_Backtrace', 'dlsym',
+          )
+
+          def run(*args, **kwargs):
+              print('+', ' '.join(str(a) for a in args), flush=True)
+              subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+          def read(*args):
+              return subprocess.check_output([str(a) for a in args], text=True).strip()
+
+          def sign(path, identifier):
+              run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', identifier, path)
+              run('codesign', '--verify', '--strict', path)
+              detail = subprocess.run(['codesign', '--display', '--verbose=4', str(path)],
+                                      text=True, capture_output=True, check=True).stderr
+              cdhash = re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)
+              if cdhash is None or not re.search(r'^Page size=4096$', detail, re.M):
+                  sys.exit(f'{path} requires a 4 KiB signature and primary CDHash')
+              return cdhash[1]
+
+          sdk = Path(read('xcrun', '--sdk', 'macosx', '--show-sdk-path'))
+          source = ROOT / 'drivers/NativeMetal'
+          pin = json.loads((source / 'manifests/mesa_pin.json').read_text())
+          mesa_git = ROOT / '.cache/mesa-work'
+          mesa_source = ROOT / '.cache' / ('native-metal-mesa-' + pin['mesa_commit'][:12])
+          if not mesa_source.is_dir():
+              mesa_source.mkdir(parents=True)
+              with subprocess.Popen(['git', '-C', str(mesa_git), 'archive', pin['mesa_commit']],
+                                    stdout=subprocess.PIPE) as archive:
+                  run('tar', '-xf', '-', '-C', mesa_source, stdin=archive.stdout)
+                  assert archive.wait() == 0
+
+          mesa_build = ROOT / 'build/native-metal-mesa-macos27'
+          cache_tools = ROOT / '.cache/mesa-venv/bin'
+          clang = read('xcrun', '--sdk', 'macosx', '--find', 'clang')
+          clangxx = read('xcrun', '--sdk', 'macosx', '--find', 'clang++')
+          ar = read('xcrun', '--sdk', 'macosx', '--find', 'ar')
+          strip = read('xcrun', '--sdk', 'macosx', '--find', 'strip')
+          # Use macos15.0 deployment target for Xcode 26.6 compatibility while emitting arm64e Mach-O
+          target_triple = 'arm64e-apple-macos15.0'
+          flags = ['-target', target_triple, '-isysroot', str(sdk), '-fstack-protector-strong']
+          cross = mesa_build.with_suffix('.cross')
+          cross.parent.mkdir(parents=True, exist_ok=True)
+          cross.write_text(
+              f"[binaries]\nc = {clang!r}\ncpp = {clangxx!r}\nobjc = {clang!r}\n"
+              f"ar = {ar!r}\nstrip = {strip!r}\npkg-config = '/usr/bin/false'\n"
+              "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+              "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
+              f"c_args = {[*flags, '-D_DARWIN_C_SOURCE', '-DHAVE_DLFCN_H=1']!r}\n"
+              f"cpp_args = {flags!r}\nobjc_args = {flags!r}\n"
+              + ''.join(f"{lang}_link_args = {[*flags, '-Wl,-fixup_chains']!r}\n"
+                        for lang in ('c', 'cpp', 'objc'))
+          )
+          run(cache_tools / 'meson', 'setup', mesa_build, mesa_source, '--wrap-mode=nodownload',
+              '--cross-file', cross, '-Db_ndebug=true',
+              '-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds=kgsl', '-Dtools=freedreno',
+              '-Dplatforms=macos', '-Dglx=disabled', '-Degl=disabled', '-Dgbm=disabled',
+              '-Dopengl=false', '-Dgles1=disabled', '-Dgles2=disabled', '-Dllvm=disabled',
+              '-Dlibunwind=disabled', '-Dshared-glapi=disabled', '-Dxmlconfig=disabled',
+              '-Dshader-cache=disabled', '-Dbuild-tests=false', '-Dvideo-codecs=', '-Dvulkan-layers=')
+          run(cache_tools / 'ninja', '-C', mesa_build, *(f'src/{name}' for name in MESA_LIBS))
+          libs = [mesa_build / 'src' / name for name in MESA_LIBS]
+
+          output = ROOT / 'build/native-metal-macos27'
+          output.mkdir(parents=True, exist_ok=True)
+          bundle = output / f'{BUNDLE}.bundle'
+          contents = bundle / 'Contents'
+          macos_dir = contents / 'MacOS'
+          res_dir = contents / 'Resources'
+          macos_dir.mkdir(parents=True, exist_ok=True)
+          res_dir.mkdir(parents=True, exist_ok=True)
+
+          compiler = source / 'cpp/air-to-nir'
+          pm4 = source / 'cpp/pm4-a740'
+          frontend = source / 'objc' / BUNDLE
+          target = ['-target', target_triple]
+          base = [*target, '-isysroot', str(sdk), '-O2', '-fstack-protector-strong']
+          local_includes = [
+              '-I', source / 'schema/include', '-I', compiler / 'include', '-I', pm4 / 'include',
+              '-I', pm4 / 'third_party/mesa-registers/generated',
+          ]
+          mesa_includes = []
+          for parent, paths in (
+              (mesa_source, ('include', 'src', 'src/compiler', 'src/compiler/nir', 'src/freedreno',
+                             'src/freedreno/common', 'src/freedreno/ir3')),
+              (mesa_build, ('src', 'src/compiler', 'src/compiler/nir', 'src/freedreno/ir3', 'src/freedreno/isa')),
+          ):
+              for path in paths:
+                  mesa_includes.extend(('-isystem', parent / path))
+          air_flags = [
+              '-DNM_AIR_HAS_MESA=1', '-DNDEBUG', '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
+              '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1', '-DHAVE_STRUCT_TIMESPEC=1', *mesa_includes,
+          ]
+          frontend_flags = ['-fobjc-arc', '-Wno-deprecated-declarations']
+          files = [
+              *((path, air_flags) for path in sorted((compiler / 'src').glob('*.cpp'))),
+              *((path, []) for path in sorted((pm4 / 'src').glob('*.cpp'))),
+              (frontend / f'{BUNDLE}.mm', frontend_flags),
+          ]
+          def compile_source(entry):
+              path, fl = entry
+              obj = output / f'{path.stem}.o'
+              run(clangxx, *base, '-std=c++20', *local_includes, *fl, '-c', path, '-o', obj)
+              return obj
+          with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
+              objects = list(ex.map(compile_source, files))
+          boundary = output / 'RustPacBoundary.o'
+          run(clang, *base, '-std=c11', '-c', frontend / 'RustPacBoundary.c', '-o', boundary)
+
+          target_dir = output / 'cargo'
+          env = dict(os.environ, RUSTC_BOOTSTRAP='1', MACOSX_DEPLOYMENT_TARGET='15.0', SDKROOT=str(sdk))
+          run('cargo', '+1.98.0', '-Z', 'build-std=std,panic_unwind', 'build', '--locked',
+              '--target', 'arm64e-apple-darwin', '--target-dir', target_dir, '--release',
+              '-p', 'native-metal-v2-ffi', cwd=source, env=env)
+          raw_archive = target_dir / 'arm64e-apple-darwin/release/libnative_metal_v2_ffi.a'
+          archive = output / 'libnative_metal_v2_ffi_pac.a'
+          renames = [f'--redefine-sym=_{s}=_nmb_pac_{s.lstrip("_")}' for s in PAC_SYMBOLS]
+          run('llvm-objcopy', *renames, raw_archive, archive)
+
+          executable = macos_dir / BUNDLE
+          linkmap = output / f'{BUNDLE}.map'
+          iogpu = ('-framework', 'IOGPU') if (sdk / 'System/Library/PrivateFrameworks/IOGPU.framework').exists() else ()
+          run(clangxx, *target, '-isysroot', str(sdk), '-bundle', *objects, boundary, archive, *libs,
+              '-Wl,-dead_strip', '-Wl,-fixup_chains', f'-Wl,-map,{linkmap}', '-lobjc', '-lz',
+              '-F', sdk / 'System/Library/PrivateFrameworks',
+              '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface',
+              '-framework', 'IOKit', *iogpu, '-o', executable)
+          run(sys.executable, ROOT / 'scripts/rust-pac-rewrite.py', executable, linkmap, archive.name, '--retag-uuid')
+          run('strip', '-x', executable)
+
+          worker_source = frontend / 'UkeAirCacheWorker.mm'
+          worker = output / AIR_WORKER
+          worker_cdhash = None
+          if worker_source.is_file():
+              worker_obj = compile_source((worker_source, ['-fobjc-arc']))
+              air_objs = objects[:len(list((compiler / 'src').glob('*.cpp')))]
+              run(clangxx, *target, '-isysroot', str(sdk), worker_obj, *air_objs, *libs,
+                  '-Wl,-dead_strip', '-Wl,-fixup_chains', '-lobjc', '-lz', '-o', worker)
+              run('strip', '-x', worker)
+              worker_cdhash = sign(worker, 'org.unixnu.shader-cache.worker')
+
+          (contents / 'Info.plist').write_bytes(plistlib.dumps({
+              'CFBundleIdentifier': IDENTIFIER, 'CFBundleExecutable': BUNDLE, 'CFBundlePackageType': 'BNDL',
+              'CFBundleVersion': '1', 'CFBundleShortVersionString': '1',
+              'LSMinimumSystemVersion': '15.0', 'NSPrincipalClass': f'{BUNDLE}Device',
+          }))
+          identity = {
+              'native_metal_commit': read('git', '-C', source, 'rev-parse', 'HEAD'),
+              'mesa_commit': pin['mesa_commit'], 'chip_id': '0x43030b00',
+              'target': target_triple, 'rust_toolchain': '1.98.0',
+          }
+          (res_dir / 'gpu-build.json').write_text(json.dumps(identity, indent=2) + '\n')
+          cdhash = sign(bundle, IDENTIFIER)
+          digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+          trust = dict(identity, cdhash=cdhash, executable_sha256=digest)
+          if worker_cdhash:
+              trust['air_worker'] = dict(cdhash=worker_cdhash, sha256=hashlib.sha256(worker.read_bytes()).hexdigest())
+          (output / 'trust.json').write_text(json.dumps(trust, indent=2) + '\n')
+          print(f'SUCCESS {bundle}: CDHash={cdhash} sha256={digest}')
+          PY
+
+      - name: Upload NativeAdrenoMetalV2 macOS 27.3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos27-native-metal-6204e70f
+          path: |
+            UniXNU/build/native-metal-macos27/NativeAdrenoMetalV2.bundle
+            UniXNU/build/native-metal-macos27/NativeAdrenoShaderCacheWorker
+            UniXNU/build/native-metal-macos27/trust.json
+          retention-days: 14
