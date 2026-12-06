@@ -67,11 +67,11 @@ jobs:
           git -C drivers/NativeMetal checkout --detach FETCH_HEAD
           git -C drivers/NativeMetal rev-parse HEAD
 
-      - name: Install build dependencies (LLVM, bison, flex, ninja, meson, mako, pyyaml)
+      - name: Install build dependencies (LLVM, glslang, bison, flex, ninja, meson, mako, pyyaml)
         run: |
           set -x
           for attempt in 1 2 3; do
-            if brew install llvm bison flex ninja pkg-config; then break; fi
+            if brew install llvm glslang bison flex ninja pkg-config; then break; fi
             brew update --quiet || true
             sleep $((attempt * 10))
           done
