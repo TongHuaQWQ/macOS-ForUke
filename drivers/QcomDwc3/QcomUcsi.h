@@ -90,10 +90,15 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
                 u->data_host_requested = u->data_host_error = 0;
             }
             if (connect_change) u->connect_change_latched = 1;
+            const int new_partner = (int)(status >> 29);
+            if (new_partner == kUcsiPartnerDfp && u->partner == kUcsiPartnerUfp) {
+                u->data_host_requested = 0;
+                u->data_host_error = 0;
+            }
             u->status = status;
             u->connected = connected;
             u->usb = (status >> 21) & 1;
-            u->partner = (int)(status >> 29);
+            u->partner = new_partner;
             u->status_valid = 1;
             if (!u->connected) {u->data_host_requested = 0; u->data_host_error = 0;}
             return ucsi_command(u, kUcsiAckStatus, out, kUcsiAckCommand);

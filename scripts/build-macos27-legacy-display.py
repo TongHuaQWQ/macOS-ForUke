@@ -758,7 +758,7 @@ if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').
         BATT_OUT / 'Sm7675RemoteProc.o', BATT_OUT / 'Sm7675Scm.o',
         BATT_OUT / 'AdspProbe.o', BATT_OUT / 'BatteryProbe.o', battery_late,
     ]
-    for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr', 'ShengQrtr'):
+    for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr', 'ShengChargeAuth', 'ShengQrtr'):
         compile_c(KITS / (stem + '.c'), BATT_OUT / (stem + '.o'), rp_inc)
         extra_objects.append(BATT_OUT / (stem + '.o'))
     if (KITS / 'UkeAudioProbe.cpp').is_file():

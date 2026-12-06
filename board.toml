@@ -1273,7 +1273,7 @@ effective-security-mode-sep = 1
 [adt.product.string]
 product-name = "MacBook Pro (14-inch PROLED XDR Display)"
 product-description = "MacBook Pro (14-inch PROLED XDR Display)"
-product-soc-name = "Apple M5"
+product-soc-name = "Qualcomm Snapdragon 7+ Gen 3"
 fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
 unique-model = "K114cAP"
