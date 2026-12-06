@@ -22,6 +22,7 @@
 #include "ArmSmmu4KContext.h"
 #include "SmmuBypass.h"
 #include "UkeUsbBoard.h"
+#include "WcnPower.h"
 #include "Sm7675RemoteProc.h"
 #include "Sm7675Scm.h"
 extern "C" {
@@ -1097,8 +1098,9 @@ extern "C" void uke_wpss_probe(void) {
     if (!mode || mode > 3 || native_wifi_wpss_stats[0]) return;
     gClientLock = IOLockAlloc();
     if (gClientLock && mode == 2) uke_wifi_qrtr_start();  // the router link registers before the DSP can open it
+    (void)uke_wcn_power_get(UKE_WCN_WLAN);
     thread_t thread = nullptr;
-    if (!gClientLock || kernel_thread_start(wpssThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
+    if (!gClientLock || kernel_thread_start(wpssThread, nullptr, &thread) != KERN_SUCCESS) {(void)uke_wcn_power_put(UKE_WCN_WLAN); fail(StMapped, -7); return;}
     thread_deallocate(thread);
     thread_t logThread = nullptr;
     if (kernel_thread_start(wifiLogDumpThread, nullptr, &logThread) == KERN_SUCCESS) thread_deallocate(logThread);

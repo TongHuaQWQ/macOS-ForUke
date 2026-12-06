@@ -41,7 +41,7 @@ git = "https://github.com/UniXNU/GopFramebuffer.git"
 #   22aa79e  IOMobileFramebufferLegacy::finfoSupportIOSharedQueue, slot 461, PAC 0xd3c1 (26C5035r)
 #   09c206b  queuedAfter(), walking OriginalLegacySwapRequest.next (kRequestNext)
 # scripts/build-macos27-legacy-display.py and legacy-display-26C5035r.json carry the same two changes.
-commit = "96c183498769aadd9af774ee71588570afb9b5e3"
+commit = "2bb3503f0d6206a14011abe5104448e82700f19d"
 
 [[source]]
 name = "AdrenoMetal"

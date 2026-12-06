@@ -388,7 +388,7 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 extern "C" {
 char boot_progress_ext[8][48];
 char boot_progress_ext_wide[2][112];
-volatile uint32_t native_gpu_dcvs[15];
+// native_gpu_dcvs[15] is now defined strongly by GpuPowerProbe.cpp.
 }
 extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
@@ -758,9 +758,19 @@ if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').
         BATT_OUT / 'Sm7675RemoteProc.o', BATT_OUT / 'Sm7675Scm.o',
         BATT_OUT / 'AdspProbe.o', BATT_OUT / 'BatteryProbe.o', battery_late,
     ]
-    for stem in ('ShengGpr', 'ShengBattmgr', 'ShengQrtr'):
+    for stem in ('ShengGpr', 'ShengAudioReach', 'ShengBattmgr', 'ShengQrtr'):
         compile_c(KITS / (stem + '.c'), BATT_OUT / (stem + '.o'), rp_inc)
         extra_objects.append(BATT_OUT / (stem + '.o'))
+    if (KITS / 'UkeAudioProbe.cpp').is_file():
+        compile_cpp(KITS / 'UkeAudioProbe.cpp', BATT_OUT / 'UkeAudioProbe.o', ('-Oz', *rp_inc))
+        extra_objects.append(BATT_OUT / 'UkeAudioProbe.o')
+    if (KITS / 'ShengAudioService.cpp').is_file():
+        compile_cpp(KITS / 'ShengAudioService.cpp', BATT_OUT / 'ShengAudioService.o', ('-Oz', '-DXNU_TARGET_OS_OSX=1', *rp_inc))
+        audio_svc_late = BATT_OUT / 'ShengAudioService.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
+             BATT_OUT / 'ShengAudioService.o', audio_svc_late])
+        extra_objects.append(audio_svc_late)
     # QcomRpmh.c uses sm7675_rp_* namespaced symbols so it never collides with libQcomDwc3.a's 8-arg QcomRpmh.o.
     for stem in ('QcomMdt', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'QcomQrtr', 'FatVolume'):
         compile_c(remoteproc / (stem + '.c'), BATT_OUT / (stem + '.o'), rp_inc)
@@ -799,6 +809,55 @@ if (KITS / 'WifiProbe.cpp').is_file() and (qmi_module / 'tools/stage-wcn6750-qmi
     require(len(qmi_objects) == 2, f'Both WCN6750 QMI objects present ({len(qmi_objects)})')
     extra_objects += qmi_objects + ath11k_objects
     print(f'WiFi(WCN6750/ath11k): compiled WifiProbe, WifiAth11k, WifiNet, {len(ath11k_objects)} ath11k + {len(qmi_objects)} QMI objects')
+
+# SM7675 WCN6750 Bluetooth (QcaBluetooth@a84d7d3 + UkeBluetoothClock + BluetoothProbe + BluetoothFirmware).
+bt_module = ROOT / 'drivers/QcaBluetooth'
+if (KITS / 'BluetoothProbe.cpp').is_file() and (bt_module / 'include/qbt.h').is_file():
+    BT_OUT = OUT / 'qca-bluetooth'
+    BT_OUT.mkdir(exist_ok=True)
+    run([sys.executable, str(bt_module / 'tools/prepare-linux.py')])
+    bt_c_flags = tuple('-I' + str(bt_module / folder) for folder in ('include', 'src', 'shim', 'out/linux')) + (
+        '-I', str(KITS), '-Wno-sign-compare', '-Wno-unused-function', '-Wno-unused-parameter',
+    )
+    bt_objs = []
+    for rel in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_geni.c', 'src/qbt_tty.c', 'out/linux/btqca.c'):
+        src = bt_module / rel
+        obj = BT_OUT / (src.stem + '.o')
+        compile_c(src, obj, bt_c_flags, record='bsd/DEVELOPMENT/kern_exec.o.json')
+        bt_objs.append(obj)
+    for stem in ('UkeBluetoothClock', 'BluetoothFirmware'):
+        obj = BT_OUT / (stem + '.o')
+        compile_c(KITS / (stem + '.c'), obj, bt_c_flags, record='bsd/DEVELOPMENT/kern_exec.o.json')
+        bt_objs.append(obj)
+    compile_cpp(KITS / 'BluetoothProbe.cpp', BT_OUT / 'BluetoothProbe.o',
+                ('-I', str(bt_module / 'include'), '-I', str(KITS), '-I', str(ROOT / 'kits/ArmSmmu4K')))
+    bt_objs.append(BT_OUT / 'BluetoothProbe.o')
+    bt_archive_dir = ROOT / 'build/qca-bluetooth'
+    bt_archive_dir.mkdir(parents=True, exist_ok=True)
+    bt_archive = bt_archive_dir / 'libQcaBluetooth.a'
+    bt_archive.unlink(missing_ok=True)
+    run(['xcrun', 'ar', 'rcs', bt_archive, *bt_objs])
+    print(f'Bluetooth(WCN6750/QcaBluetooth): archived {len(bt_objs)} objects into {bt_archive.name}')
+
+# Panel backlight (two KTZ8866 I2C drivers, late-registered as AppleARMBacklight) and PMIC physical buttons.
+if (KITS / 'AppleARMBacklight.cpp').is_file() and (KITS / 'BacklightProbe.cpp').is_file():
+    BL_OUT = OUT / 'backlight'
+    BL_OUT.mkdir(exist_ok=True)
+    compile_cpp(KITS / 'BacklightProbe.cpp', BL_OUT / 'BacklightProbe.o', ('-I', str(KITS)))
+    compile_cpp(KITS / 'AppleARMBacklight.cpp', BL_OUT / 'AppleARMBacklight.o', ('-Oz', '-I', str(KITS)))
+    bl_late = BL_OUT / 'AppleARMBacklight.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_AppleARMBacklight.cpp',
+         BL_OUT / 'AppleARMBacklight.o', bl_late])
+    extra_objects += [BL_OUT / 'BacklightProbe.o', bl_late]
+    print('Backlight(KTZ8866/AppleARMBacklight): compiled BacklightProbe + late AppleARMBacklight')
+
+if (KITS / 'ButtonProbe.cpp').is_file():
+    BTN_OUT = OUT / 'buttons'
+    BTN_OUT.mkdir(exist_ok=True)
+    compile_cpp(KITS / 'ButtonProbe.cpp', BTN_OUT / 'ButtonProbe.o', ('-Oz', '-I', str(KITS)))
+    extra_objects.append(BTN_OUT / 'ButtonProbe.o')
+    print('Buttons(SPMI/PDC): compiled ButtonProbe')
 
 keystore_source = ROOT / 'kits/uke/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
@@ -849,7 +908,7 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    source_sha256={source_name(p): sha(p) for p in sources},
+    source_sha256={source_name(p): sha(p) for p in sources if Path(p).is_file()},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'],
     compiled_object_sha256=sha(obj),

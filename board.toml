@@ -589,8 +589,8 @@ tools = true
 # Which entry the countdown picks. "tools" reaches Tools -> Advanced Logger (the QR log exporter) on a
 # board with no usable keys; "xnu" is the normal boot.
 default = "xnu"
-dram_size = "0x13FE00000"            # XNU VM DRAM: this unit's whole high run (0x8C0000000-0xA0000000, 5 GiB).
-dram_base = "0x8C0000000"            # high DRAM range 0x8C0000000-0xA0000000; the ADT writes /chosen/dram-base
+dram_size = "0x80000000"             # Low 2 GiB DRAM bank (0x80000000-0x100000000), matching UniXNU-sheng for low-bank outside adoption.
+dram_base = "0x80000000"             # Matches dts/uke.dts memory@80000000.
 skip_setup_tool = "scripts/seed-data-skip-setup.py"   # used by --skip-setup
 panic_screen = true                  # native XNU panic output; Font.h is vendored in scripts/
 # The signed root-policy bundle build-sheng-source-storage.py writes: with
@@ -770,7 +770,7 @@ kernel_args = [
   "interrupt-masked-debug-mode=0",
   "gpu-power=9",
   "gpu-metal=1",
-  "gpu-dcvs=0",
+  "gpu-dcvs=1",
   "fb-gpu=1",
   "sheng-gpu-owned-coherent=1",
   "cpufreq=4",
@@ -812,7 +812,7 @@ kernel_args = [
   # stage 10 the nub ("usb-drd0") registered, 11 the controller started, 12 the role thread, and negative stages -12..-17
   # naming which of those failed. Same byte count as "usb=1", so the 1000-byte command line is untouched.
   # usb=0 during desktop bring-up to avoid 1 Hz beat console spam; restore usb=4 when testing USB.
-  "usb=0",
+  "usb=1",
   "adsp=2",
   # "usb-rails=0",
   # "usb-host=5",
@@ -820,6 +820,8 @@ kernel_args = [
   "touch=4",
   "touch-hid=1",
   "keyboard=1",
+  "backlight=1",
+  "buttons=1",
   # usb-conn=1 asserts GCTL.SOFTCONN from the beat sampler, i.e. pulls the device up by hand. The family does it
   # in XDCI_POWER_ON, which configd's USBDeviceConfiguration asks for -- and this board has no userland yet, so
   # nothing asks. With the counter in the beat line (`pwron=`) one panel then says which of the two it is: a
@@ -830,7 +832,7 @@ kernel_args = [
   # before powering WCN6750 rails, so early boot is unaffected. Add `log-bluetooth=2` (controller RX/
   # process trace) or `log-bluetooth=3` (HCI ring buffer) or `bt-rails=0` (skip RPMh vote) when
   # debugging (keep total kernel_args <= 1000 bytes).
-  "bluetooth=0",
+  "bluetooth=1",
   # "bt-rails=0",
   "disable-watchdogd=1",
   # "exec-log=1",
@@ -932,7 +934,7 @@ kernel_args = [
   # was being retired altogether. Here it stays, and it is part of the single-owner arbitration: the
   # component (package/uke_usb.c, built by build-uke-usb.py) remains in the tree, and this is the
   # argument that keeps it from touching the DWC3 that drivers/QcomDwc3 now owns. 9 bytes.
-  "uke_usb=0",
+  # "uke_usb=0",
   # ON again for the b204 channel round, and this time the firmware fills the hole that made every
   # earlier attempt impossible: UkeUsbLogDxe powers the USB30 GDSC, releases the block reset and ungates
   # the three high-speed branches before hand-off (PcdUkeUsbPowerOn), because nothing else in this boot
@@ -1032,6 +1034,7 @@ kernel_args = [
 # Replaces the obsolete iPadOS 17 (21H461) fixups (including the BTAudioHALPlugin disable stub).
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.15,63b7ca8,68008052,28008052",
 ]
 
 [payload.adt]
@@ -1057,8 +1060,16 @@ text_fixups = [
 # and the GIC diag need a kernel that starts, so the node stays out for this round.
 tool = "scripts/make-uke-adt.py"
 chip_id = "6050"                      # T6050 (Mac17,11), synced with UniXNU-sheng macos-27.3-26C5035r
-owned_memory_outside_ranges = 16
-memory_excluded_ranges = 16          # DarwinBoot fills this with the within-window reserved ranges (pram window, boot stamps).      # Also adopt free lower DRAM on 8 GB Pad 7.
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = [
+  "0xa7000000:0x010c0000",   # UEFI FD / Info Blk / Log Buffer / Stack / SEC/Sched/FV BsData
+  "0xae000000:0x0a000000",   # Reserve loader initrd (0xaeca1018) + UEFI RtData fragments (0xb0..0xb1) + ABL initrd (0xb2..0xb8)
+  "0xc8000000:0x02000000",   # GPU GMU Pool
+  "0xd0000000:0x00010000",   # UkeAudioProbe fixed ADSP DMA buffer
+  "0xe5400000:0x01040000",   # Display Reserved (splash_region) tail
+]
+owned_memory_excluded_ranges = 16     # DarwinBoot fills this with the within-window reserved ranges (high-bank holes, pram window, boot stamps).
+loader_inputs = true                  # DarwinBoot fills darwinboot-loader-inputs so outside-bs=1 safely excludes the payload disk.
                                       # Enabled after the uke_mark panic fix: the merged DarwinBoot only reserves the window head and
                                       # relies on this table; without it XNU can allocate over the pram/mark/payload windows and freeze
                                       # minutes into a boot (bt128). The old loader reserved the whole window, so bt126 did not need it.
@@ -1257,11 +1268,12 @@ certificate-production-status = 0
 effective-production-status-ap = 0
 certificate-security-mode = 1
 effective-security-mode-sep = 1
-"kern.maxvnodes" = 0x13400
+"kern.maxvnodes" = 0x8000
 
 [adt.product.string]
 product-name = "MacBook Pro (14-inch PROLED XDR Display)"
 product-description = "MacBook Pro (14-inch PROLED XDR Display)"
+product-soc-name = "Apple M5"
 fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
 unique-model = "K114cAP"

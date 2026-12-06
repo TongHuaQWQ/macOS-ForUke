@@ -135,7 +135,7 @@ def main():
     bsd_sources = [component / f for f in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_geni.c', front)]
     # BluetoothFirmware.c is compiled into libShengUfs.a by build-sheng-source-storage.py (matching upstream sheng),
     # so only the UART clock RCG unit belongs in libQcaBluetooth.a to avoid duplicate symbols at kernel link time.
-    board_c_sources = [kits / 'Sm7675GeniUart.c']
+    board_c_sources = [kits / 'Sm7675GeniUart.c', kits / 'UkeBluetoothClock.c']
     osfmk_c_sources = [kits / 'Sm7675BtGcc.c']
     cxx_sources = [kits / 'WcnPower.cpp', kits / 'BluetoothProbe.cpp']
 

@@ -384,6 +384,17 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
         }
         ++stat->calls;if(status)++stat->fails;
         if(selector<kSelectors){++stat->selector_calls[selector];if(status)++stat->selector_fails[selector];stat->selector_status[selector]=(uint32_t)status;}
+        // Brightness has no known selector on macOS: show every selector once, with its first arguments and sizes.
+        static uint64_t seenSelectors[4];
+        if(selector<256 && !(seenSelectors[selector>>6]&(1ull<<(selector&63)))) {
+            seenSelectors[selector>>6]|=1ull<<(selector&63);
+            printf("UKE IOMFB sel %u pid=%d st=%x scalars=%u/%u %llx %llx %llx struct=%u/%u\n",selector,stat->pid,(unsigned)status,
+                   args?args->scalarInputCount:0,args?args->scalarOutputCount:0,
+                   (args&&args->scalarInput&&args->scalarInputCount>0)?(unsigned long long)args->scalarInput[0]:0ull,
+                   (args&&args->scalarInput&&args->scalarInputCount>1)?(unsigned long long)args->scalarInput[1]:0ull,
+                   (args&&args->scalarInput&&args->scalarInputCount>2)?(unsigned long long)args->scalarInput[2]:0ull,
+                   args?args->structureInputSize:0,args?args->structureOutputSize:0);
+        }
     }
     return status;
 }
@@ -546,6 +557,10 @@ extern "C" void uke_wpss_probe(void) __attribute__((weak_import));
 extern "C" void uke_usb_probe(void) __attribute__((weak_import));
 extern "C" void sheng_cpufreq_probe(void) __attribute__((weak_import));
 extern "C" void uke_keyboard_probe(void) __attribute__((weak_import));
+extern "C" void sheng_buttons_probe(void) __attribute__((weak_import));
+extern "C" void sheng_backlight_probe(void) __attribute__((weak_import));
+extern "C" void uke_bluetooth_probe(void) __attribute__((weak_import));
+extern "C" void uke_audio_probe(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));
 // [0] the latest busy set, [1..3] matching threads that are not idle, for the diagnostic page (BootLog.c).
 extern "C" {char native_iokit_busy_text[4][192];}
@@ -620,6 +635,7 @@ void native_legacy_display_late_probe(void) {
     sheng_ethernet_probe();
     sheng_gpu_power_probe();
     native_touch_probe();
+    if (sheng_buttons_probe) sheng_buttons_probe();
     native_hid_input_probe();
     // The ADSP / battery / Wi-Fi probes are owner diagnostics whose archives this configuration does not link
     // (they are built by archive steps the desktop-only defconfig does not run). Calling them through arm64e
@@ -631,6 +647,9 @@ void native_legacy_display_late_probe(void) {
     if (uke_usb_probe) uke_usb_probe();
     if (sheng_cpufreq_probe) sheng_cpufreq_probe();
     if (uke_keyboard_probe) uke_keyboard_probe();
+    if (sheng_backlight_probe) sheng_backlight_probe();
+    if (uke_bluetooth_probe) uke_bluetooth_probe();
+    if (uke_audio_probe) uke_audio_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,

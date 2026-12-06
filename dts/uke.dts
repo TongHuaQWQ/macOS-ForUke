@@ -31,10 +31,13 @@
     // This unit is the 8 GB SKU (MemTotal 7492 MiB); the live /memory reg shows the
     // fragments 0x880000000+0x2FB00000, 0x8B0000000+0x9F00000 and 0x8BA100000+0x1E00000
     // besides this run, and the 12 GB reference machine used 0x8C0000000+0x240000000.
-    memory@8c0000000 {
+    memory@80000000 {
         device_type = "memory";
-        // 5 GiB minus the 2 MiB panic-log region reserved at the tail (see [payload.adt] panic_region).
-        reg = <0x00000008 0xC0000000 0x00000001 0x3FE00000>;
+        // Low 2 GiB DRAM bank (0x80000000-0x100000000), matching UniXNU-sheng so
+        // window-outside-memory-adoption.patch adopts all low-bank outside ranges
+        // discovered by DarwinBoot@59fcf5d while the high-bank window is dynamically
+        // sized at 0x880000000..0xA00000000.
+        reg = <0x00000000 0x80000000 0x00000000 0x80000000>;
     };
 
     cpus {

@@ -1969,7 +1969,8 @@
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
-  "finfoSupportIOSharedQueue": 461
+  "finfoSupportIOSharedQueue": 461,
+  "setBrightnessGated": 397
  },
  "leaves": [],
  "prototypes": {
@@ -1998,7 +1999,8 @@
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
-  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()"
+  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
+  "setBrightnessGated": "IOReturn setBrightnessGated(int32_t)"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2016,6 +2018,7 @@
   "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
   "_native_legacy_set_refresh_properties": "0xfffffe000ac329d0",
   "_native_legacy_swap_info_dispatch": "0xfffffe000ac2e8a0",
+  "_native_legacy_relbufinfo_notify_dispatch": "0xfffffe000ac2e780",
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
@@ -2554,10 +2557,6 @@
    "opaque396_106377",
    "Ev"
   ],
-  "opaque397": [
-   "opaque397_146095",
-   "Ev"
-  ],
   "opaque398": [
    "opaque398_113530",
    "Ev"
@@ -2921,6 +2920,10 @@
   "swapSetColorMatrix": [
    "opaque343_100630",
    "EPvjj"
+  ],
+  "setBrightnessGated": [
+   "set_brightness_gated",
+   "Ei"
   ]
  },
  "caller_diversity": {},
