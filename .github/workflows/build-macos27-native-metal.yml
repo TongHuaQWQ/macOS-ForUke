@@ -299,7 +299,7 @@ jobs:
           (contents / 'Info.plist').write_bytes(plistlib.dumps({
               'CFBundleIdentifier': IDENTIFIER, 'CFBundleExecutable': BUNDLE, 'CFBundlePackageType': 'BNDL',
               'CFBundleVersion': '1', 'CFBundleShortVersionString': '1',
-              'LSMinimumSystemVersion': '15.0', 'NSPrincipalClass': f'{BUNDLE}Device',
+              'LSMinimumSystemVersion': '15.0', 'NSPrincipalClass': 'NativeAdrenoMetalDevice',
           }))
           identity = {
               'native_metal_commit': read('git', '-C', source, 'rev-parse', 'HEAD'),
