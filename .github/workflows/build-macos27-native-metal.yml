@@ -228,6 +228,24 @@ jobs:
           res_dir.mkdir(parents=True, exist_ok=True)
 
           compiler = source / 'cpp/air-to-nir'
+          # Mirror Mesa/Turnip ir3_trim_constlen(): cap per-stage VS/FS constlen <= 252 vec4s
+          # via key.safe_constlen=1 so combined eff_vs_cl + eff_fs_cl never exceeds A7xx 512 vec4s
+          # (fixes macOS 27.3 QuartzCore fixed_vert_lph_gen + fixed_frag_lph_cpf status=-13).
+          ir3_pipe_path = compiler / 'src/ir3_pipeline.cpp'
+          ir3_pipe_src = ir3_pipe_path.read_text()
+          anchor = '    const uint32_t branchstack = ir3_shader_branchstack_hw(v);'
+          assert anchor in ir3_pipe_src, 'ir3_pipeline.cpp anchor missing'
+          patch_snippet = '''    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
+        v->constlen > 252u && !key.safe_constlen) {
+        key.safe_constlen = 1;
+        struct ir3_shader_variant *v_safe_cl =
+            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
+            v = v_safe_cl;
+        }
+    }
+''' + anchor
+          ir3_pipe_path.write_text(ir3_pipe_src.replace(anchor, patch_snippet, 1))
           pm4 = source / 'cpp/pm4-a740'
           frontend = source / 'objc' / BUNDLE
           target = ['-target', target_triple]
