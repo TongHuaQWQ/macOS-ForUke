@@ -235,17 +235,19 @@ jobs:
           ir3_pipe_src = ir3_pipe_path.read_text()
           anchor = '    const uint32_t branchstack = ir3_shader_branchstack_hw(v);'
           assert anchor in ir3_pipe_src, 'ir3_pipeline.cpp anchor missing'
-          patch_snippet = '''    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
-        v->constlen > 252u && !key.safe_constlen) {
-        key.safe_constlen = 1;
-        struct ir3_shader_variant *v_safe_cl =
-            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
-        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
-            v = v_safe_cl;
-        }
-    }
-''' + anchor
-          ir3_pipe_path.write_text(ir3_pipe_src.replace(anchor, patch_snippet, 1))
+          patch_lines = [
+              '    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&',
+              '        v->constlen > 252u && !key.safe_constlen) {',
+              '        key.safe_constlen = 1;',
+              '        struct ir3_shader_variant *v_safe_cl =',
+              '            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);',
+              '        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {',
+              '            v = v_safe_cl;',
+              '        }',
+              '    }',
+              anchor,
+          ]
+          ir3_pipe_path.write_text(ir3_pipe_src.replace(anchor, '\n'.join(patch_lines), 1))
           pm4 = source / 'cpp/pm4-a740'
           frontend = source / 'objc' / BUNDLE
           target = ['-target', target_triple]
