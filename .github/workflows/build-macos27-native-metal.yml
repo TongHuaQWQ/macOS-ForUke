@@ -16,7 +16,7 @@ on:
       native_metal_commit:
         description: 'UniXNU/NativeMetal commit'
         required: true
-        default: '83ab115e'
+        default: '83ab115eccccf2b8f8c9e325257232f54fc6b5ea'
       xcode:
         description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
         required: true
@@ -69,7 +69,7 @@ jobs:
           set -x
           rm -rf drivers/NativeMetal
           git clone --no-checkout https://github.com/UniXNU/NativeMetal.git drivers/NativeMetal
-          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '83ab115e' }}"
+          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '83ab115eccccf2b8f8c9e325257232f54fc6b5ea' }}"
           git -C drivers/NativeMetal checkout --detach FETCH_HEAD
           git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-on-83ab115e.patch"
           git -C drivers/NativeMetal rev-parse HEAD
@@ -109,7 +109,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: macos27-native-metal-v2-${{ runner.arch }}-${{ inputs.native_metal_commit || '83ab115e' }}
+          key: macos27-native-metal-v2-${{ runner.arch }}-${{ inputs.native_metal_commit || '83ab115eccccf2b8f8c9e325257232f54fc6b5ea' }}
 
       - name: Fetch pinned Mesa source for NativeMetal NIR/IR3 compiler
         working-directory: UniXNU
