@@ -1,6 +1,6 @@
 name: build-macos27-native-metal
 
-# Build standalone NativeMetal (Allenwdk/NativeMetal@6204e70f — NativeAdrenoMetalV2,
+# Build standalone NativeMetal (UniXNU/NativeMetal@83ab115e + A732 patch — NativeAdrenoMetalV2,
 # direct AIR -> NIR -> IR3 -> PM4 without metal2vulkan/Turnip) for macOS 27.3 (26C5035r, arm64e).
 
 on:
@@ -10,13 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       core_commit:
-        description: 'Allenwdk/UniXNU commit'
+        description: 'UniXNU/UniXNU commit'
         required: true
-        default: 'c0d82c0a52884217aca1e56eecf35453675bf2f9'
+        default: '7b1237932be1c66c85b39ddb702e1473deb1cc3b'
       native_metal_commit:
-        description: 'Allenwdk/NativeMetal commit'
+        description: 'UniXNU/NativeMetal commit'
         required: true
-        default: '6204e70f0a5725962f7c753c9b52c57cff886680'
+        default: '83ab115e'
       xcode:
         description: 'Xcode version on macos-26 (/Applications/Xcode_<version>.app)'
         required: true
@@ -47,25 +47,33 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
 
-      - name: Check out Allenwdk/UniXNU at pinned commit
+      - name: Check out device repo (for A732 patch)
         uses: actions/checkout@v4
         with:
-          repository: Allenwdk/UniXNU
-          ref: ${{ inputs.core_commit || 'c0d82c0a52884217aca1e56eecf35453675bf2f9' }}
+          path: device
+
+      - name: Check out UniXNU/UniXNU at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_commit || '7b1237932be1c66c85b39ddb702e1473deb1cc3b' }}
           path: UniXNU
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
-      - name: Init NativeMetal submodule at pinned commit
+      - name: Clone UniXNU/NativeMetal at pinned commit and apply A732 patch
         working-directory: UniXNU
         run: |
           set -x
-          git submodule update --init --depth 1 drivers/NativeMetal
-          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '6204e70f0a5725962f7c753c9b52c57cff886680' }}"
+          rm -rf drivers/NativeMetal
+          git clone --no-checkout https://github.com/UniXNU/NativeMetal.git drivers/NativeMetal
+          git -C drivers/NativeMetal fetch --depth 1 origin "${{ inputs.native_metal_commit || '83ab115e' }}"
           git -C drivers/NativeMetal checkout --detach FETCH_HEAD
+          git -C drivers/NativeMetal apply "$GITHUB_WORKSPACE/device/.github/patches/a732-on-83ab115e.patch"
           git -C drivers/NativeMetal rev-parse HEAD
+          git -C drivers/NativeMetal diff --stat
 
       - name: Install build dependencies (LLVM, glslang, bison, flex, ninja, meson, mako, pyyaml)
         run: |
@@ -101,7 +109,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: macos27-native-metal-v1-${{ runner.arch }}-${{ inputs.native_metal_commit || '6204e70f0a5725962f7c753c9b52c57cff886680' }}
+          key: macos27-native-metal-v2-${{ runner.arch }}-${{ inputs.native_metal_commit || '83ab115e' }}
 
       - name: Fetch pinned Mesa source for NativeMetal NIR/IR3 compiler
         working-directory: UniXNU
@@ -228,26 +236,6 @@ jobs:
           res_dir.mkdir(parents=True, exist_ok=True)
 
           compiler = source / 'cpp/air-to-nir'
-          # Mirror Mesa/Turnip ir3_trim_constlen(): cap per-stage VS/FS constlen <= 252 vec4s
-          # via key.safe_constlen=1 so combined eff_vs_cl + eff_fs_cl never exceeds A7xx 512 vec4s
-          # (fixes macOS 27.3 QuartzCore fixed_vert_lph_gen + fixed_frag_lph_cpf status=-13).
-          ir3_pipe_path = compiler / 'src/ir3_pipeline.cpp'
-          ir3_pipe_src = ir3_pipe_path.read_text()
-          anchor = '    const uint32_t branchstack = ir3_shader_branchstack_hw(v);'
-          assert anchor in ir3_pipe_src, 'ir3_pipeline.cpp anchor missing'
-          patch_lines = [
-              '    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&',
-              '        v->constlen > 252u && !key.safe_constlen) {',
-              '        key.safe_constlen = 1;',
-              '        struct ir3_shader_variant *v_safe_cl =',
-              '            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);',
-              '        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {',
-              '            v = v_safe_cl;',
-              '        }',
-              '    }',
-              anchor,
-          ]
-          ir3_pipe_path.write_text(ir3_pipe_src.replace(anchor, '\n'.join(patch_lines), 1))
           pm4 = source / 'cpp/pm4-a740'
           frontend = source / 'objc' / BUNDLE
           target = ['-target', target_triple]
@@ -339,9 +327,8 @@ jobs:
       - name: Upload NativeAdrenoMetalV2 macOS 27.3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: macos27-native-metal-6204e70f
+          name: macos27-native-metal-83ab115e
           path: |
             UniXNU/build/native-metal-macos27/NativeAdrenoMetalV2.bundle
-            UniXNU/build/native-metal-macos27/NativeAdrenoShaderCacheWorker
             UniXNU/build/native-metal-macos27/trust.json
           retention-days: 14
