@@ -24,13 +24,13 @@ index 78b8e03..43616a1 100644
      }
  
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index f348388..54c9c0b 100644
+index f348388..bc4aa1e 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -901,6 +901,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
-     refl.max_half_reg = v->info.max_half_reg;
-     refl.full_reg_footprint = (v->info.max_reg >= 0) ? static_cast<uint32_t>(v->info.max_reg + 1) : 0u;
-     refl.half_reg_footprint = (v->info.max_half_reg >= 0) ? static_cast<uint32_t>(v->info.max_half_reg + 1) : 0u;
+@@ -882,6 +882,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
 +    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
 +        v->constlen > 252u && !key.safe_constlen) {
 +        key.safe_constlen = 1;
@@ -40,9 +40,9 @@ index f348388..54c9c0b 100644
 +            v = v_safe_cl;
 +        }
 +    }
-     refl.branchstack = ir3_shader_branchstack_hw(v);
-     refl.shared_size_bytes = v->shared_size;
-     refl.pvtmem_size_bytes = v->pvtmem_size;
+     res.ir3_bytes.resize(v->info.size);
+     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+ 
 diff --git a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
 index 4dff17b..242778f 100644
 --- a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h

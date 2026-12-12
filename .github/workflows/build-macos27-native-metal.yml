@@ -167,8 +167,18 @@ jobs:
           )
 
           def run(*args, **kwargs):
-              print('+', ' '.join(str(a) for a in args), flush=True)
-              subprocess.run([str(a) for a in args], check=True, **kwargs)
+              cmd = [str(a) for a in args]
+              print('+', ' '.join(cmd), flush=True)
+              if 'stdin' in kwargs:
+                  subprocess.run(cmd, check=True, **kwargs)
+                  return
+              res = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+              if res.stdout:
+                  print(res.stdout, end='', flush=True)
+              if res.returncode != 0:
+                  tail = ' | '.join(l.strip() for l in (res.stdout or '').splitlines()[-12:] if l.strip())
+                  print(f"::error::CMD_FAIL({res.returncode}) {' '.join(cmd[:4])}: {tail[:900]}", flush=True)
+                  sys.exit(res.returncode)
 
           def read(*args):
               return subprocess.check_output([str(a) for a in args], text=True).strip()
@@ -290,7 +300,11 @@ jobs:
               '-F', sdk / 'System/Library/PrivateFrameworks',
               '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface',
               '-framework', 'IOKit', *iogpu, '-o', executable)
-          run(sys.executable, ROOT / 'scripts/rust-pac-rewrite.py', executable, linkmap, archive.name, '--retag-uuid')
+          pac_py = ROOT / 'scripts/rust-pac-rewrite.py'
+          pac_src = pac_py.read_text()
+          if '0 <= tracked <= 17:' in pac_src:
+              pac_py.write_text(pac_src.replace('0 <= tracked <= 17:', '0 <= tracked <= 28:', 1))
+          run(sys.executable, pac_py, executable, linkmap, archive.name, '--retag-uuid')
           run('strip', '-x', executable)
 
           worker_source = frontend / 'UkeAirCacheWorker.mm'
