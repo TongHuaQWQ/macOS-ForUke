@@ -1,0 +1,202 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..99afdc7 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -166,6 +166,64 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
+ 
+ #define         MAX_POLL_QUANTA                 2
+ TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
++TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", -1);
++
++static inline int
++sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next)
++{
++	(void)pset;
++	if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
++		if ((map & (1ULL << sheng_edge_prime_cpu)) != 0) {
++			return sheng_edge_prime_cpu;
++		}
++		/* SM7675 3E(0..2) + 4M(3..6) + 1P(7): prefer 4x A720 M-cores over 3x A520 E-cores. */
++		if (sheng_edge_prime_cpu == 7 && (map & 0x78ULL) != 0) {
++			map &= 0x78ULL;
++		}
++	}
++	if (use_next) {
++		int cpuid = lsb_next(map, last_chosen);
++		if (cpuid >= 0) {
++			return cpuid;
++		}
++	}
++	return lsb_first(map);
++}
++
++static inline bool
++sheng_thread_should_upmigrate(processor_t processor, thread_t thread)
++{
++	if (sheng_edge_prime_cpu < 0 || sheng_edge_prime_cpu >= 64) {
++		return false;
++	}
++	if (thread == THREAD_NULL || (thread->state & TH_IDLE) != 0 ||
++	    thread->bound_processor != PROCESSOR_NULL ||
++	    thread->sched_pri >= BASEPRI_RTQUEUES) {
++		return false;
++	}
++	if (thread->base_pri < BASEPRI_DEFAULT && thread->sched_pri < BASEPRI_DEFAULT) {
++		return false;
++	}
++	if (processor->cpu_id == sheng_edge_prime_cpu) {
++		return false;
++	}
++	processor_t prime_proc = processor_array[sheng_edge_prime_cpu];
++	if (prime_proc != PROCESSOR_NULL && prime_proc->is_recommended &&
++	    prime_proc->state == PROCESSOR_IDLE) {
++		return true;
++	}
++	if (sheng_edge_prime_cpu == 7 && processor->cpu_id < 3 &&
++	    processor->processor_set != PROCESSOR_SET_NULL &&
++	    processor->processor_set->pset_id == 0) {
++		processor_t m_proc = processor_array[3];
++		if (m_proc != PROCESSOR_NULL && m_proc->processor_set != PROCESSOR_SET_NULL &&
++		    (m_proc->processor_set->cpu_state_map[PROCESSOR_IDLE] &
++		     m_proc->processor_set->recommended_bitmask) != 0) {
++			return true;
++		}
++	}
++	return false;
++}
+ 
+ #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
+ int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
+@@ -2586,6 +2644,11 @@ thread_select(thread_t          thread,
+ 
+ 		bool avoid_processor     = !is_yielding && SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, *reason);
+ 
++		/* SM7675 multi-pset up-migration: force AST_REBALANCE when a faster core (X4/A720) is IDLE. */
++		if (!avoid_processor && !is_yielding && sheng_thread_should_upmigrate(processor, thread)) {
++			avoid_processor = true;
++		}
++
+ 		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
+ 
+ 		current_thread_can_keep_running = (
+@@ -5036,7 +5099,13 @@ choose_processor_smt(
+ 		 */
+ 		nset = starting_pset;
+ #else /* CONFIG_SCHED_EDGE */
+-		nset = next_pset(pset);
++		if (desc_pset_walk && pset->pset_id > 0) {
++			nset = pset_array[pset->pset_id - 1];
++		} else if (desc_pset_walk) {
++			nset = starting_pset;
++		} else {
++			nset = next_pset(pset);
++		}
+ #endif /* CONFIG_SCHED_EDGE */
+ 
+ 		if (nset != starting_pset) {
+@@ -5109,6 +5178,25 @@ choose_processor(
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	/* SM7675 multi-pset clutch: for default/foreground threads (base_pri or sched_pri >= BASEPRI_DEFAULT),
++	 * start search at the P-cluster pset (containing edge-prime-cpu=7, Cortex-X4 2.8 GHz)
++	 * so sustained single-core workloads stay on P(X4) -> M(A720) -> E(A520) even after timeshare decay. */
++	bool desc_pset_walk = false;
++	if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
++	    (thread->base_pri >= BASEPRI_DEFAULT || thread->sched_pri >= BASEPRI_DEFAULT) &&
++	    thread->bound_processor == PROCESSOR_NULL) {
++		processor_t prime_proc = processor_array[sheng_edge_prime_cpu];
++		if (prime_proc != PROCESSOR_NULL && prime_proc->processor_set != PROCESSOR_SET_NULL &&
++		    prime_proc->is_recommended) {
++			if (prime_proc->processor_set != pset) {
++				pset = change_locked_pset(pset, prime_proc->processor_set);
++				starting_pset = pset;
++				processor = PROCESSOR_NULL;
++			}
++			desc_pset_walk = (pset->pset_id > 0);
++		}
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+@@ -5143,7 +5231,19 @@ choose_processor(
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+-					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++					bool prefer_faster_idle = false;
++					if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
++					    (thread->base_pri >= BASEPRI_DEFAULT || thread->sched_pri >= BASEPRI_DEFAULT)) {
++						if (processor->cpu_id != sheng_edge_prime_cpu &&
++						    (idle_map & (1ULL << sheng_edge_prime_cpu)) != 0) {
++							prefer_faster_idle = true;
++						} else if (sheng_edge_prime_cpu == 7 && processor->cpu_id < 3 &&
++						    (idle_map & 0x78ULL) != 0) {
++							prefer_faster_idle = true;
++						}
++					}
++					if (!prefer_faster_idle &&
++					    !(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
+ 						return processor;
+ 					}
+ 				}
+@@ -5219,10 +5319,7 @@ choose_processor(
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
+-		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+-		if (cpuid < 0) {
+-			cpuid = lsb_first(preferred_idle_map);
+-		}
++		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -5234,10 +5331,7 @@ choose_processor(
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+-			if (cpuid < 0) {
+-				cpuid = lsb_first(non_avoided_idle_map);
+-			}
++			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -5248,7 +5342,7 @@ choose_processor(
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-		cpuid = lsb_first(idle_map);
++		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+@@ -5326,7 +5420,13 @@ choose_processor(
+ 		 */
+ 		nset = starting_pset;
+ #else /* CONFIG_SCHED_EDGE */
+-		nset = next_pset(pset);
++		if (desc_pset_walk && pset->pset_id > 0) {
++			nset = pset_array[pset->pset_id - 1];
++		} else if (desc_pset_walk) {
++			nset = starting_pset;
++		} else {
++			nset = next_pset(pset);
++		}
+ #endif /* CONFIG_SCHED_EDGE */
+ 
+ 		if (nset != starting_pset) {
+@@ -5802,6 +5902,10 @@ csw_check_locked(
+ 		return check_reason | AST_PREEMPT;
+ 	}
+ 
++	if (sheng_thread_should_upmigrate(processor, thread)) {
++		return check_reason | AST_PREEMPT;
++	}
++
+ #if CONFIG_SCHED_SMT
+ 	/*
+ 	 * Even though we could continue executing on this processor, a
