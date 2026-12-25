@@ -359,4 +359,9 @@ void native_keystore_probe(void) {
     native_keystore_stage = 3;
     native_keystore_checkpoint();
 }
+
+// Strong defaults for upstream AppleKeyStoreState@2051df3 weak_import hooks (keeps arm64e chained_imports=0).
+int native_aks_per_user_not_found(void) { return 0; }
+int native_aks_soft_screen_lock(void) { return 0; }
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
 }

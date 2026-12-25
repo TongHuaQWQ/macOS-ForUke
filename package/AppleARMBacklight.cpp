@@ -76,7 +76,8 @@ constexpr uint32_t kSclFirmware = 0x503018, kSclStock = (7u << 20) | (10u << 10)
 constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05, kBlEnable = 0x08, kBlEnableBit = 0x40;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
-constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
+// Aligned with Xiaomi Pad 7 (uke) factory display_id_4630947039571902850.xml (~782-800 nits max).
+constexpr uint32_t kMinNits = 2, kMidNits = 180, kMaxNits = 800;
 constexpr uint32_t kMaxLevel = 2047, kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};

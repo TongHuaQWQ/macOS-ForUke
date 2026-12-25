@@ -1209,6 +1209,7 @@ apfs-preboot-uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 
 [adt.chosen.bytes]
 mac-address-wifi0 = "020000756750"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
 # The boot nonce itself. On Apple silicon iBoot writes it into /chosen and Image4 reads it back through
 # the magazine path; nothing on this board produces one, so the slot read fails for every magazine.
 boot-nonce = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"

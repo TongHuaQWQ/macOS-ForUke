@@ -34,6 +34,7 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
 extern "C" IOService *sheng_keyboard_cover_allocate(void);
 extern "C" IOService *uke_cover_sensor_allocate(void);
+extern "C" IOService *uke_als_hid_allocate(void);
 extern "C" bool uke_cover_sensor_publish(IOService *, bool);
 extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
@@ -628,6 +629,17 @@ void publishCover() {
     if (kb->hid) {
         kb->hidRetry = 0;
         sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+        static bool sAlsHidStarted = false;
+        if (!sAlsHidStarted) {
+            sAlsHidStarted = true;
+            if (IOService *ares = IOService::getResourceService()) {
+                IOService *als = uke_als_hid_allocate();
+                bool ok = als && als->init() && als->attach(ares) && als->start(ares);
+                if (ok && als) als->registerService();
+                if (!ok && als) { als->detach(ares); OSSafeReleaseNULL(als); }
+                IOLog("UKE ALS: IOHIDEventService attach ok=%u\n", ok ? 1u : 0u);
+            }
+        }
     } else {
         kb->hidRetry = nowMs() + 2000;
         bump(8, 1 << 24);

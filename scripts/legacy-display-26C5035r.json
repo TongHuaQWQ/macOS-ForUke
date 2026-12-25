@@ -1966,6 +1966,8 @@
     "setDisplayDevice": 289,
     "setDigitalOutMode": 291,
     "setGammaTable": 307,
+    "getMatrix": 308,
+    "setMatrix": 309,
     "setColorRemapMode": 312,
     "getColorRemapMode": 313,
     "swapSetColorMatrix": 343,
@@ -1998,6 +2000,8 @@
     "setDisplayDevice": "IOReturn setDisplayDevice(uint32_t)",
     "setDigitalOutMode": "IOReturn setDigitalOutMode(uint32_t,uint32_t)",
     "setGammaTable": "IOReturn setGammaTable(void *)",
+    "getMatrix": "IOReturn getMatrix(uint32_t,void *)",
+    "setMatrix": "IOReturn setMatrix(uint32_t,const void *)",
     "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
     "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
     "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
@@ -2017,6 +2021,13 @@
     "_native_legacy_surface_stride": "0xfffffe000aee2780",
     "_native_legacy_surface_format": "0xfffffe000aee2744",
     "_native_legacy_surface_planes": "0xfffffe000aee27b0",
+    "_native_legacy_surface_plane_offset": "0xfffffe000aee28dc",
+    "_native_legacy_surface_plane_stride": "0xfffffe000aee2da4",
+    "_native_legacy_surface_plane_width": "0xfffffe000aee2a74",
+    "_native_legacy_surface_plane_height": "0xfffffe000aee2b40",
+    "_native_legacy_surface_plane_element": "0xfffffe000aee2e70",
+    "_native_legacy_surface_plane_size": "0xfffffe000aee29a8",
+    "_native_legacy_surface_copy_value": "0xfffffe000aee8898",
     "_native_legacy_surface_create": "0xfffffe000aef4218",
     "_native_legacy_surface_allocate": "0xfffffe000aede790",
     "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
@@ -2905,6 +2916,14 @@
     "setGammaTable": [
       "opaque307_106766",
       "EPv"
+    ],
+    "getMatrix": [
+      "opaque308_19157",
+      "EjPv"
+    ],
+    "setMatrix": [
+      "opaque309_255734",
+      "EjPKv"
     ],
     "setColorRemapMode": [
       "opaque312_238157",

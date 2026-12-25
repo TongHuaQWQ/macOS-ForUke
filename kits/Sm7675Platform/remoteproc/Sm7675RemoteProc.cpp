@@ -17,7 +17,7 @@ namespace {
 constexpr uint64_t kIpcc = 0x406000, kAoss = 0xc300000, kRsc = 0x17a20000;
 constexpr unsigned kIpccIrq = 32 + 229, kRscIrq = 32 + 5, kRscOffset = 0xd00;
 constexpr unsigned kTcs = 1, kTcsBit = 1u << kTcs;
-constexpr unsigned kVoteOwners = 3, kVoteSlots = 4;
+constexpr unsigned kVoteOwners = 5, kVoteSlots = 4;
 constexpr uint32_t kClients[] = {24, QCOM_IPCC_CLIENT_LPASS};
 
 using Doorbell = void (*)(uint32_t);
@@ -169,8 +169,14 @@ int applyVotes(unsigned owner, const Sm7675RpmhVote *next)
     for (unsigned i = 0; i < n; ++i) write(gRsc, kRscOffset + writes[i].offset, writes[i].value);
     uint64_t deadline;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    while (!__atomic_load_n(&gRscComplete, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline)
+    while (!__atomic_load_n(&gRscComplete, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline) {
+        if (read(gRsc, kRscOffset + gRscLayout.irq_status) & kTcsBit) {
+            write(gRsc, kRscOffset + gRscLayout.irq_clear, kTcsBit);
+            __atomic_store_n(&gRscComplete, 1u, __ATOMIC_RELEASE);
+            break;
+        }
         waitBriefly((event_t)&gRscComplete);
+    }
     if (!__atomic_load_n(&gRscComplete, __ATOMIC_ACQUIRE)) {
         // The votes may already have reached the AOP. Do not replay or lower them from an unknown state.
         gRscUncertain = true;

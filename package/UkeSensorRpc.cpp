@@ -24,7 +24,7 @@ void sheng_fw_close(void *handle);
 }
 
 namespace {
-constexpr uint64_t kArenaPa = 0x99900000ull; // cdsp_region@99900000 (20 MiB no-map reserved)
+constexpr uint64_t kArenaPa = 0x9B300000ull; // camera_region@9b300000 (8 MiB no-map reserved; keeps cdsp_region@99900000 free for Hexagon NPU)
 constexpr uint64_t kSmmuBase = 0x15000000ull;
 constexpr uint64_t kSmmuSize = 0x100000ull;
 constexpr const char *kPackPath = "/private/var/root/uke-sensors.pack";

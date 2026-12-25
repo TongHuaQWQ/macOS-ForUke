@@ -47,8 +47,8 @@ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __attribute__((weak_import));
 /* Live CPU/L3/AMP scheduler telemetry exported to UkeDpu9Sysctl.c (kern.unixnu_cpu_sched):
- * [0..2]=voteMHz[0..2] [3]=l3MHz [4]=l3MaxMHz [5]=memTier [6]=recMask [7]=recChanges */
-volatile uint32_t native_cpufreq_sched_ext[8] = {};
+ * [0..2]=voteMHz[0..2] [3]=l3MHz [4]=l3MaxMHz [5]=memTier [6]=recMask [7]=recChanges [8..10]=stateMHz[0..2] */
+volatile uint32_t native_cpufreq_sched_ext[12] = {};
 __attribute__((weak)) bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     (void)out;
     return false;
@@ -246,8 +246,10 @@ struct MemBcmState {
     unsigned inFlightCmds;
     uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
     uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
+    uint32_t wantTier, fails;
 };
 MemBcmState gMemBcm;
+bool gBrightSave = true;
 
 // Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
 struct DomainSnapshot {
@@ -260,6 +262,7 @@ struct L3Snapshot {
 };
 struct MemBcmSnapshot {
     uint32_t enabled, ready, tier, mc0Vote, sh0Vote, acvVote, mc0Unit, sh0Unit, sends;
+    uint32_t wantTier, fails;
 };
 struct CpuSnapshot {
     uint64_t sequence, sampleNs, intervalNs;
@@ -382,6 +385,8 @@ void snapshotMemBcm() {
     s.mc0Unit = gMemBcm.mc0.unit;
     s.sh0Unit = gMemBcm.sh0.unit;
     s.sends = gMemBcm.sends;
+    s.wantTier = gMemBcm.wantTier;
+    s.fails = gMemBcm.fails;
 }
 
 uint32_t mmioLe32(uintptr_t base, size_t off) {
@@ -491,7 +496,7 @@ void reclaimMemBcmInFlight() {
     lck_mtx_unlock(&uke_apps_smmu_mutex);
 }
 
-bool applyMemBcmTier(uint32_t tier) {
+bool sendMemBcmTier(uint32_t tier) {
     if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
     reclaimMemBcmInFlight();
     if (gMemBcm.inFlight) return false;
@@ -566,6 +571,12 @@ bool applyMemBcmTier(uint32_t tier) {
     if (!done) return false;
     reclaimMemBcmInFlight();
     return true;
+}
+
+bool applyMemBcmTier(uint32_t tier) {
+    if (sendMemBcmTier(tier)) return true;
+    ++gMemBcm.fails;
+    return false;
 }
 
 uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
@@ -698,8 +709,12 @@ void governorThread(void *, wait_result_t) {
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
     bool fastPoll = false;
+    uint64_t brightQuietNs = 0;
+    uint8_t brightBurst = 0;
+    uint8_t memHiStreak = 0;
+    bool brightQuiet = false;
     for (;;) {
-        IOSleep(fastPoll ? 4 : 8);
+        IOSleep(fastPoll ? 4 : (brightQuiet ? 16 : 8));
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -740,6 +755,28 @@ void governorThread(void *, wait_result_t) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
+        uint32_t sumBusyPm = 0;
+        for (unsigned c = 0; c < kCpus; ++c) sumBusyPm += cpuBusy[c];
+        const uint64_t maxBusyPm = (busy[2] > busy[1] ? busy[2] : busy[1]) > busy[0]
+            ? (busy[2] > busy[1] ? busy[2] : busy[1]) : busy[0];
+        if (!gBrightSave || framing || boost || maxBusyPm >= 500 || sumBusyPm >= 550) {
+            brightQuietNs = 0;
+            brightBurst = 0;
+            brightQuiet = false;
+        } else if (maxBusyPm >= 250 || sumBusyPm >= 400) {
+            if (brightBurst == 0) {
+                brightBurst = 1;
+                brightQuiet = (brightQuietNs >= 200000000ull);
+            } else {
+                brightQuietNs = 0;
+                brightBurst = 0;
+                brightQuiet = false;
+            }
+        } else {
+            brightBurst = 0;
+            if (brightQuietNs < 200000000ull) brightQuietNs += ns;
+            brightQuiet = (brightQuietNs >= 200000000ull);
+        }
         native_cpufreq_rec rec = {};
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
@@ -788,10 +825,13 @@ void governorThread(void *, wait_result_t) {
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
-                else if (quietNs[d] < 192000000ull)
+                else if (d == 2 && busy[1] >= 500) {
+                    // Keep X4 warm (>=75% max) when M-cluster (A720) is actively loaded for instant burst handoff.
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 4 < (uint64_t)l.khz[nonTurboMax] * 3) ++want;
+                } else if (quietNs[d] < 192000000ull && (!gBrightSave || framing || busy[d] >= 150))
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
-            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
-                // Keep E cluster above floor to avoid spinlock timeouts.
+            } else if (gEFloorKHz && !(gBrightSave && brightQuiet) && l.khz[nonTurboMax] >= 1500000) {
+                // Keep E cluster above floor when active; release on bright-screen quiet idle (Wave B1).
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
             const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
@@ -813,7 +853,9 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 250000000ull) {
+                // Hold M/P clusters longer (750 ms) to avoid cross-core migration drops on single-core bursts.
+                const uint64_t downHoldNs = (d > 0) ? 750000000ull : 250000000ull;
+                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
             } else {
@@ -881,14 +923,15 @@ void governorThread(void *, wait_result_t) {
                 __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0);
             uint32_t wantMask = 0xffu;
             if (parkEnabled && armReady && &sched_perfcontrol_update_recommended_cores) {
-                const bool busyNow = framing || boost || busy[2] >= 200 || busy[1] >= 250 || busy[0] >= 500;
+                // Keep all 8 cores (including X4 prime) recommended while panel is on;
+                // only park to E-cores (0x07) when panel is off and deeply quiet.
+                const bool busyNow = !panelOff || framing || boost || busy[2] >= 200 || busy[1] >= 250 || busy[0] >= 500;
                 if (busyNow) {
                     parkQuietNs = 0;
                     wantMask = 0xffu;
                 } else {
                     parkQuietNs += ns;
                     if (panelOff && parkQuietNs >= 1000000000ull) wantMask = 0x07u;
-                    else if (!panelOff && parkQuietNs >= 1500000000ull) wantMask = 0x7fu;
                     else wantMask = curRecMask;
                 }
                 if (wantMask != curRecMask) {
@@ -905,22 +948,35 @@ void governorThread(void *, wait_result_t) {
             native_cpufreq_sched_ext[5] = gMemBcm.tier;
             native_cpufreq_sched_ext[6] = curRecMask;
             native_cpufreq_sched_ext[7] = recChanges;
+            native_cpufreq_sched_ext[8] = rec.state_mhz[0];
+            native_cpufreq_sched_ext[9] = rec.state_mhz[1];
+            native_cpufreq_sched_ext[10] = rec.state_mhz[2];
+            native_cpufreq_sched_ext[11] = (uint32_t)busy[2];
         }
         fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
-            uint32_t sumBusy = 0;
-            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
             uint32_t wantTier = 0;
-            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
-            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
+            const bool hiLoad = busy[2] >= 500 || busy[1] >= 500 || sumBusyPm >= 3000;
+            if (framing || boost) {
+                memHiStreak = 2;
+                wantTier = 2;
+            } else if (hiLoad) {
+                if (memHiStreak < 2) ++memHiStreak;
+                wantTier = (!gBrightSave || memHiStreak >= 2) ? 2u : 1u;
+            } else {
+                memHiStreak = 0;
+                if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusyPm >= 1500) wantTier = 1;
+            }
+            gMemBcm.wantTier = wantTier;
+            const uint64_t memDownHoldNs = (gBrightSave && !framing && !boost) ? 240000000ull : 960000000ull;
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (memDownNs >= 960000000ull) {
+                if (memDownNs >= memDownHoldNs) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {
@@ -993,9 +1049,9 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
         "l3 mapped=%u enabled=%u vote_khz=%u vote_valid=%u lut_min_khz=%u lut_max_khz=%u\n",
         s.l3.mapped, s.l3.enabled, s.l3.voteKHz, s.l3.voteValid, s.l3.lutMinKHz, s.l3.lutMaxKHz);
     if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
-        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\n",
+        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u want=%u fails=%u bright_save=%u\n",
         s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,
-        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);
+        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends, s.memBcm.wantTier, s.memBcm.fails, gBrightSave ? 1u : 0u);
     if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
         "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n",
         s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
@@ -1061,6 +1117,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     gFloorKHz = minMHz * 1000;
     gEFloorKHz = eMinMHz * 1000;
     PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));
+    unsigned brightSave = 1;
+    PE_parse_boot_argn("cpufreq-bright-save", &brightSave, sizeof(brightSave));
+    gBrightSave = (brightSave != 0);
     PE_parse_boot_argn("cpufreq-boost-max-c", &boostMaxC, sizeof(boostMaxC));
     if (boostMaxC < 50) boostMaxC = 50;
     if (boostMaxC > 105) boostMaxC = 105;

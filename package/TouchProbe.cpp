@@ -668,6 +668,11 @@ static void touchThread(void *, wait_result_t) {
         // fallback when the interrupt cannot be armed (native_touch_irq_stats[0] then says 2).
         unsigned pollOnly = 0;
         PE_parse_boot_argn("sheng-touch-poll", &pollOnly, sizeof pollOnly);
+        unsigned gameMode = 0;
+        if (PE_parse_boot_argn("uke-touch-gamemode", &gameMode, sizeof gameMode) && gameMode) {
+            const int gmOk = nvt_set_custom_cmd(&s->chip, 0x0f, 1);
+            IOLog("UKE TCH: game_mode=1 ok=%d\n", gmOk);
+        }
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
         uint32_t seen = gTouchIrqEvents;
         uint64_t dozeAfter, lastContact = mach_absolute_time(), lastWake = lastContact;

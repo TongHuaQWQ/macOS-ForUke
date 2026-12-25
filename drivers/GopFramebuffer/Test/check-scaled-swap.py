@@ -47,6 +47,7 @@ kick_host = (
 
 harness = r'''
 #include "NativeLegacyRequest.h"
+#include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
 #include <cassert>
@@ -243,8 +244,9 @@ struct Display {
     bool stagedReady = false;
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc; };
     DirectSlot directSlots[4] = {};
+    void *ml = nullptr;
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -272,14 +274,16 @@ struct Display {
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     int directSlot(OSObject *s, IOMemoryDescriptor *m) {
         ++gC.directSlotCalls;
-        directSlots[1] = {s, m, 0x10000000U};
+        directSlots[1] = {s, m, 0x10000000U, {}};
         return 1;
     }
     bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *) {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    void flip(uint32_t, uint32_t) { ++flipCalls; }
+    void flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; }
+    bool validateSwapMultiLayer(const OriginalLegacySwapRequest *) { return false; }
+    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *) { return false; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
@@ -541,6 +545,69 @@ int main() {
         d.transferred = false;
         d.removeValidated(&r1);
         d.pendingReq = nullptr;
+    }
+
+    /* === 6. Multi-layer single-layer fallback (ml != nullptr, kickOnceMultiLayer returns false):
+              MUST skip 1-layer directSlot/directSlots[0..3] path and still wait on gpuWrote! === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x22);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        int fakeMl = 1;
+        d.ml = &fakeMl;
+        d.directBoot = false;
+        d.addValidated(&req);
+        d.pendingReq = &req;
+        gC = {};
+        gC.gpuReady = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 1 && d.transferred && gC.directToBootCalls == 0);
+        gC.gpuReady = true;
+        d.transferred = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 2 && gC.directToBootCalls == 1 && gC.finishCalls == 1);
+        d.ml = nullptr;
+        d.pendingReq = nullptr;
+    }
+
+    /* === 7. Single-layer validateSwap() rejects rotation (+0x268), uiEdgeMode > 1 (+0x214),
+              non-zero uiSoftEdgeCoverage (+0x258), and EDRCompensation.enable (+0x22d+8) while
+              accepting normal kern_SwapSetLayer defaults (uiEdgeMode=1, flagBit9=1, -0.0f). === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x33);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto reqOk = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        const uint32_t edge1 = 1u, negZero = 0x80000000u;
+        std::memcpy(reqOk.raw + 0x214u, &edge1, 4);
+        std::memcpy(reqOk.raw + 0x258u, &negZero, 4);
+        reqOk.raw[0x229u] = 1u;
+        assert(d.validateSwap(&reqOk));
+        d.removeValidated(&reqOk);
+
+        auto reqRot = reqOk;
+        const uint32_t rot1 = 1u;
+        std::memcpy(reqRot.raw + 0x268u, &rot1, 4);
+        assert(!d.validateSwap(&reqRot) && gC.lastReason == 3);
+
+        auto reqEdge2 = reqOk;
+        const uint32_t edge2 = 2u;
+        std::memcpy(reqEdge2.raw + 0x214u, &edge2, 4);
+        assert(!d.validateSwap(&reqEdge2) && gC.lastReason == 3);
+
+        auto reqSoft = reqOk;
+        const uint32_t soft = 0xbf800000u; // -1.0f
+        std::memcpy(reqSoft.raw + 0x258u, &soft, 4);
+        assert(!d.validateSwap(&reqSoft) && gC.lastReason == 3);
+
+        auto reqEdr = reqOk;
+        reqEdr.raw[0x22du + 8u] = 1u;
+        assert(!d.validateSwap(&reqEdr) && gC.lastReason == 3);
     }
 
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");

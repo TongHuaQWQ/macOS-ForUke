@@ -5,6 +5,10 @@
 // SurfaceDimensions. Keyboard Power controls the on-screen keyboard when
 // the cover is folded away.
 #include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/hid/IOHIDEventService.h>
+#include <IOKit/hid/IOHIDEvent.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOTimerEventSource.h>
 #include "Wn8030.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -32,21 +36,21 @@ constexpr uint32_t kLongestReport = WN8030_TOUCHPAD_REPORT;
 constexpr uint32_t kPointerReportSize = 8;
 constexpr uint32_t kBacklightReportSize = 5;
 
-static inline uint64_t coverNowMs() {
+static inline uint64_t coverNowUs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000000ULL;
+    return ns / 1000ULL;
 }
 
-static inline uint64_t trackpadFrameUs() {
-    static uint64_t cached = 0;
-    if (!cached) {
-        unsigned hz = 0;
-        PE_parse_boot_argn("vsync", &hz, sizeof(hz));
-        if (hz < 60u || hz > 240u) hz = 120u;
-        cached = 1000000ull / hz;
-    }
-    return cached;
+static inline uint64_t coverNowMs() {
+    return coverNowUs() / 1000ULL;
+}
+
+// Hardware I2C trackpad nominal cadence is 125 Hz (8000 us, matching ReportInterval=8000).
+// Do NOT synthesize timestamps from the display vsync=144 boot-arg (6944 us), which drifts
+// 15% faster than real hardware arrival and causes 125/144/120 Hz beat judder in third-party apps.
+static inline uint64_t trackpadNominalUs() {
+    return 8000ull;
 }
 
 static inline int8_t clampInt8(int32_t v) {
@@ -320,16 +324,23 @@ class UkeMagicTrackpad : public IOHIDDevice {
         }
 
         uint8_t rep[kMt2MaxReportBytes]{};
-        // Enforce strictly monotonic display-vsync-aligned (e.g. 8333 us @ 120 Hz, 6944 us @ 144 Hz)
-        // timestamps so I2C FIFO bursts never produce velocity spikes or beat jitter.
-        const uint64_t frameUs = trackpadFrameUs();
-        const uint64_t nowRelUs = (coverNowMs() - startMs) * 1000ull;
+        // Use real monotonic hardware arrival time (in us) with gentle burst anti-clumping
+        // (min step 4000 us -> advance by nominal 8000 us matching ReportInterval=8000).
+        // This keeps dx/dt physically accurate with zero 144/125/120 Hz beat judder.
+        const uint64_t frameUs = trackpadNominalUs();
+        const uint64_t startUs = startMs * 1000ull;
+        const uint64_t nowUs = coverNowUs();
+        const uint64_t nowRelUs = (nowUs > startUs) ? (nowUs - startUs) : 0ull;
         if (!anyWasActive) {
             lastTsUs = (nowRelUs > lastTsUs + frameUs) ? nowRelUs : (lastTsUs + frameUs);
+        } else if (nowRelUs >= lastTsUs + 4000ull && nowRelUs <= lastTsUs + 40000ull) {
+            lastTsUs = nowRelUs;
+        } else if (nowRelUs > lastTsUs + 40000ull) {
+            lastTsUs = nowRelUs;
         } else {
             lastTsUs += frameUs;
         }
-        uint64_t relMs = lastTsUs / 1000ull;
+        uint64_t relMs = (lastTsUs + 500ull) / 1000ull;
         rep[0] = 0x02u;  // ReportID
         rep[1] = button;
         rep[7] = inputActive ? 0x03u : 0x02u;  // TouchActive
@@ -1059,3 +1070,271 @@ extern "C" void sheng_keyboard_cover_backlight_level(IOService *device, uint8_t 
     if (cover)
         cover->setInitialBacklight(brightness);
 }
+
+/* Pure-kernel IOHIDEventService for ALS (0xff00/0x04), ported directly from
+ * official UniXNU/QcomQshSensors (QcomQshHidService.cpp / QcomQshAlsHidService)
+ * for native macOS CoreBrightness auto-brightness. */
+extern "C" {
+extern volatile int32_t native_als_stats[8];
+extern volatile int32_t native_als_rgb[4];
+extern void uke_dpu9_truetone_tick(uint32_t cct_k) __attribute__((weak_import));
+}
+
+namespace {
+void ukeFormatAlsContainerUuid(uint64_t seed, char out[37]) {
+    uint8_t b[16];
+    for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((seed >> (8 * i)) & 0xffu);
+    uint64_t s2 = seed ^ 0x414c5330554b4531ULL;
+    for (int i = 0; i < 8; ++i) b[8 + i] = static_cast<uint8_t>((s2 >> (8 * i)) & 0xffu);
+    b[6] = static_cast<uint8_t>((b[6] & 0x0fu) | 0x40u);
+    b[8] = static_cast<uint8_t>((b[8] & 0x3fu) | 0x80u);
+    static const char kHex[] = "0123456789ABCDEF";
+    int p = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[p++] = '-';
+        out[p++] = kHex[(b[i] >> 4) & 0xf];
+        out[p++] = kHex[b[i] & 0xf];
+    }
+    out[p] = '\0';
+}
+
+// Pure-integer IEEE-754 binary64 encoder for unsigned milli-units (val = milli / 1000.0).
+// Avoids any FP/NEON register usage inside XNU kernel context.
+uint64_t ukeEncodeDoubleMilli(uint64_t milli) {
+    if (milli == 0ULL) return 0ULL;
+    const uint64_t q = milli / 1000ULL;
+    const uint64_t rem = milli % 1000ULL;
+    const uint64_t frac24 = (rem << 24) / 1000ULL;
+    const uint64_t fixed24 = (q << 24) | frac24;
+    if (fixed24 == 0ULL) return 0ULL;
+    const int msb = 63 - __builtin_clzll(fixed24);
+    const uint64_t exp = static_cast<uint64_t>((msb - 24) + 1023);
+    const uint64_t mant = (msb <= 52)
+        ? ((fixed24 << (52 - msb)) & ((1ULL << 52) - 1ULL))
+        : ((fixed24 >> (msb - 52)) & ((1ULL << 52) - 1ULL));
+    return (exp << 52) | mant;
+}
+
+// Populate IOHIDAmbientLightSensorEventData colorSpace=1 (XYZ) & CIE X/Y/Z doubles
+// at verified 26C5035r offsets (+37, +40, +48, +56 inside event->_data at [event+16]).
+// Applies STK3BCX channel white-balance calibration (G sensitivity ~1.39x, B ~0.87x)
+// and clamps chromaticity y onto the CIE daylight locus (+/-0.008) so white ambient
+// light never reports green (+Duv) and triggers magenta/pink True Tone compensation.
+void ukeAttachAlsXyz(IOHIDEvent *event, uint32_t lux, int32_t rm, int32_t gm, int32_t bm) {
+    if (!event) return;
+    if (rm <= 0 && gm <= 0 && bm <= 0) return;
+    const uint64_t r = (rm > 0 ? static_cast<uint64_t>(rm) : 0ULL) * 1000ULL;
+    const uint64_t g = (gm > 0 ? static_cast<uint64_t>(gm) : 0ULL) *  720ULL;
+    const uint64_t b = (bm > 0 ? static_cast<uint64_t>(bm) : 0ULL) * 1150ULL;
+    const uint64_t X = (412ULL * r + 358ULL * g + 180ULL * b) / 1000ULL;
+    const uint64_t Y = (213ULL * r + 715ULL * g +  72ULL * b) / 1000ULL;
+    const uint64_t Z = ( 19ULL * r + 119ULL * g + 950ULL * b) / 1000ULL;
+    const uint64_t sum = X + Y + Z;
+    if (Y == 0ULL || sum == 0ULL) return;
+    // Chromaticity x, y in 1e-4 units
+    int64_t x4 = static_cast<int64_t>((X * 10000ULL) / sum);
+    int64_t y4 = static_cast<int64_t>((Y * 10000ULL) / sum);
+    if (x4 < 2950) x4 = 2950;
+    if (x4 > 4500) x4 = 4500;
+    // CIE daylight locus: y_D = -3.000*x^2 + 2.870*x - 0.275 (in 1e-4 units)
+    const int64_t yd4 = -(3LL * x4 * x4) / 10000LL + (2870LL * x4) / 1000LL - 2750LL;
+    if (y4 < yd4 - 80) y4 = yd4 - 80;
+    if (y4 > yd4 + 80) y4 = yd4 + 80;
+    if (y4 < 2500) y4 = 2500;
+    int64_t z4 = 10000LL - x4 - y4;
+    if (z4 < 100) z4 = 100;
+    const uint64_t yMilli = static_cast<uint64_t>(lux > 0u ? lux : 1u) * 1000ULL;
+    const uint64_t xMilli = (static_cast<uint64_t>(x4) * yMilli) / static_cast<uint64_t>(y4);
+    const uint64_t zMilli = (static_cast<uint64_t>(z4) * yMilli) / static_cast<uint64_t>(y4);
+    const uint64_t xBits = ukeEncodeDoubleMilli(xMilli);
+    const uint64_t yBits = ukeEncodeDoubleMilli(yMilli);
+    const uint64_t zBits = ukeEncodeDoubleMilli(zMilli);
+    auto *const *words = reinterpret_cast<uint8_t *const *>(event);
+    uint8_t *evData = words[2];
+    if (!evData) return;
+    evData[37] = 0u; // kIOHIDEventColorSpaceXYZ = 0 (verified with CBColorFilter.filterEvent on 26C5035r)
+    memcpy(evData + 40, &xBits, sizeof(xBits));
+    memcpy(evData + 48, &yBits, sizeof(yBits));
+    memcpy(evData + 56, &zBits, sizeof(zBits));
+}
+} // namespace
+
+class UkeAlsHidService : public IOHIDEventService {
+    OSDeclareDefaultStructors(UkeAlsHidService)
+
+    IOWorkLoop *workLoop = nullptr;
+    IOTimerEventSource *pollTimer = nullptr;
+    IOLock *stateLock = nullptr;
+    OSString *transportStr = nullptr;
+    OSString *manufacturerStr = nullptr;
+    OSString *productStr = nullptr;
+    uint32_t reportIntervalUs = 500000u;
+    uint32_t lastLux = 0u;
+    uint32_t lastCct = 0u;
+    bool hasSample = false;
+    bool stopping = false;
+
+    void publishContainerID() {
+        uint64_t seed = 0;
+        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) {
+                memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            }
+            chosen->release();
+        }
+        char uuid[37];
+        ukeFormatAlsContainerUuid(seed, uuid);
+        setProperty("kUSBContainerID", uuid);
+    }
+
+    static void timerFired(OSObject *owner, IOTimerEventSource *t) {
+        auto *self = OSDynamicCast(UkeAlsHidService, owner);
+        if (!self || self->stopping) return;
+        if (native_als_stats[1] > 0 && self->stateLock) {
+            int32_t rawLux = native_als_stats[2] / 1000;
+            uint32_t lux = rawLux > 0 ? static_cast<uint32_t>(rawLux) : 0u;
+            const int32_t rm = native_als_rgb[0];
+            const int32_t gm = native_als_rgb[1];
+            const int32_t bm = native_als_rgb[2];
+            const uint32_t cct = native_als_rgb[3] > 0 ? static_cast<uint32_t>(native_als_rgb[3]) : 0u;
+            bool emit = false;
+            IOLockLock(self->stateLock);
+            int32_t cctDiff = static_cast<int32_t>(cct) - static_cast<int32_t>(self->lastCct);
+            if (cctDiff < 0) cctDiff = -cctDiff;
+            if (!self->hasSample || lux != self->lastLux || (cct != 0u && cctDiff >= 40)) {
+                self->lastLux = lux;
+                if (cct != 0u) self->lastCct = cct;
+                self->hasSample = true;
+                emit = true;
+            }
+            IOLockUnlock(self->stateLock);
+            if (emit) {
+                const uint32_t r = rm > 0 ? static_cast<uint32_t>(rm / 1000) : 0u;
+                const uint32_t g = gm > 0 ? static_cast<uint32_t>(gm / 1000) : 0u;
+                const uint32_t b = bm > 0 ? static_cast<uint32_t>(bm / 1000) : 0u;
+                self->setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
+                if (cct) self->setProperty("CurrentCCT", static_cast<unsigned long long>(cct), 32);
+                IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
+                    mach_absolute_time(), lux, r, g, b, 0u, 0u);
+                if (event) {
+                    ukeAttachAlsXyz(event, lux, rm, gm, bm);
+                    self->dispatchEvent(event, 0u);
+                    event->release();
+                }
+            }
+            if (native_als_rgb[3] > 0 && uke_dpu9_truetone_tick) {
+                uke_dpu9_truetone_tick(static_cast<uint32_t>(native_als_rgb[3]));
+            }
+        }
+        if (t && !self->stopping) {
+            uint32_t ms = self->reportIntervalUs / 1000u;
+            if (ms < 100u) ms = 100u;
+            if (ms > 2000u) ms = 2000u;
+            (void)t->setTimeoutMS(ms);
+        }
+    }
+
+public:
+    IOWorkLoop *getWorkLoop() const override { return workLoop; }
+
+    bool handleStart(IOService *provider) override {
+        if (!IOHIDEventService::handleStart(provider)) return false;
+        stateLock = IOLockAlloc();
+        workLoop = IOWorkLoop::workLoop();
+        if (!stateLock || !workLoop) return false;
+        pollTimer = IOTimerEventSource::timerEventSource(this, &UkeAlsHidService::timerFired);
+        if (!pollTimer || workLoop->addEventSource(pollTimer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(pollTimer);
+            return false;
+        }
+        transportStr = OSString::withCString("ADSP");
+        manufacturerStr = OSString::withCString("Sensortek");
+        productStr = OSString::withCString("als");
+        if (!transportStr || !manufacturerStr || !productStr) return false;
+
+        setProperty("Built-In", true);
+        setProperty("HIDServiceSupport", true);
+        setProperty("Orientation", 1ULL, 32);
+        setProperty("Placement", 1ULL, 32);
+        setProperty("ALSSensorType", 0ULL, 32);
+        publishContainerID();
+
+        stopping = false;
+        (void)pollTimer->setTimeoutMS(1000);
+        IOLog("UKE ALS: UkeAlsHidService (IOHIDEventService 0xff00/0x04) started\n");
+        return true;
+    }
+
+    void handleStop(IOService *provider) override {
+        stopping = true;
+        if (pollTimer) {
+            pollTimer->cancelTimeout();
+            if (workLoop) workLoop->removeEventSource(pollTimer);
+            OSSafeReleaseNULL(pollTimer);
+        }
+        IOHIDEventService::handleStop(provider);
+    }
+
+    void free() override {
+        OSSafeReleaseNULL(pollTimer);
+        OSSafeReleaseNULL(transportStr);
+        OSSafeReleaseNULL(manufacturerStr);
+        OSSafeReleaseNULL(productStr);
+        OSSafeReleaseNULL(workLoop);
+        if (stateLock) { IOLockFree(stateLock); stateLock = nullptr; }
+        IOHIDEventService::free();
+    }
+
+    OSString *getTransport() override { return transportStr; }
+    OSString *getManufacturer() override { return manufacturerStr; }
+    OSString *getProduct() override { return productStr; }
+    UInt32 getLocationID() override { return 5u; }
+    UInt32 getPrimaryUsagePage() override { return 0xFF00u; }
+    UInt32 getPrimaryUsage() override { return 0x04u; }
+
+    UInt32 getReportInterval() override {
+        if (!stateLock) return 500000u;
+        IOLockLock(stateLock);
+        const UInt32 interval = reportIntervalUs;
+        IOLockUnlock(stateLock);
+        return interval;
+    }
+
+    IOReturn setSystemProperties(OSDictionary *properties) override {
+        if (properties && stateLock) {
+            if (OSNumber *ri = OSDynamicCast(OSNumber, properties->getObject("ReportInterval"))) {
+                uint32_t v = ri->unsigned32BitValue();
+                if (v < 100000u) v = 100000u;
+                if (v > 2000000u) v = 2000000u;
+                IOLockLock(stateLock);
+                reportIntervalUs = v;
+                IOLockUnlock(stateLock);
+                setProperty("ReportInterval", static_cast<unsigned long long>(v), 32);
+            }
+        }
+        return IOHIDEventService::setSystemProperties(properties);
+    }
+
+    IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *, IOOptionBits) override {
+        if (type != kIOHIDEventTypeAmbientLightSensor || !stateLock) return nullptr;
+        IOLockLock(stateLock);
+        const bool ok = hasSample;
+        const uint32_t lux = lastLux;
+        IOLockUnlock(stateLock);
+        if (!ok) return nullptr;
+        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
+            mach_absolute_time(), lux,
+            native_als_rgb[0] > 0 ? static_cast<uint32_t>(native_als_rgb[0] / 1000) : 0u,
+            native_als_rgb[1] > 0 ? static_cast<uint32_t>(native_als_rgb[1] / 1000) : 0u,
+            native_als_rgb[2] > 0 ? static_cast<uint32_t>(native_als_rgb[2] / 1000) : 0u,
+            0u, 0u);
+        if (event) {
+            ukeAttachAlsXyz(event, lux, native_als_rgb[0], native_als_rgb[1], native_als_rgb[2]);
+        }
+        return event;
+    }
+};
+OSDefineMetaClassAndStructors(UkeAlsHidService, IOHIDEventService)
+
+extern "C" IOService *uke_als_hid_allocate(void) { return new UkeAlsHidService; }

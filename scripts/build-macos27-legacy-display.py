@@ -85,7 +85,6 @@ for base, (name, suffix) in abi['names'].items():
     renames.append(f'#define {base} {name}\n')
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
 
-PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
 MACOS_CONSTANTS = (
     '#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacyCurrentSwap={D['current']};\n"
@@ -107,7 +106,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -569,23 +568,6 @@ if hid_abi_path.is_file():
                 if not line.rstrip().endswith('\\'):
                     in_args = False
         (hdk_dir / 'IOHIDDevice.h').write_text('\n'.join(hdk_lines) + '\n')
-    # On macOS host SDKs, -idirafter <MacOSX.sdk>/usr/include exposes userspace MacTypes.h which
-    # redefines AbsoluteTime/Boolean/Debugger from XNU's libkern/OSTypes.h. Provide a kernel-safe shim.
-    (hid_inc / 'MacTypes.h').write_text(
-        '#pragma once\n'
-        '#define __MACTYPES__ 1\n'
-        '#include <libkern/OSTypes.h>\n'
-        'typedef SInt32 OSStatus;\n'
-        'typedef UInt32 FourCharCode;\n'
-        'typedef FourCharCode OSType;\n'
-        'typedef UInt16 UniChar;\n'
-        'typedef UInt8 Byte;\n'
-        'typedef SInt8 SignedByte;\n'
-        'typedef UInt32 ByteCount;\n'
-        'typedef UInt32 ItemCount;\n'
-        'typedef void *LogicalAddress;\n'
-        'typedef const void *ConstLogicalAddress;\n'
-    )
     dev_root = Path(os.environ.get('UNIXNU_DEVICE', '')) if os.environ.get('UNIXNU_DEVICE') else None
     hid_cpp = next(p for p in (
         ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp',
@@ -730,8 +712,7 @@ if hid_abi_path.is_file():
                 _ka = _ilu.module_from_spec(_spec)
                 _spec.loader.exec_module(_ka)
                 _info = _ka.generate(kb_dev, auth_c)
-                auth_c.write_text(auth_c.read_text().replace('__DATA_CONST,__const', '__UNIXNU_RO,__firmware'))
-                print(f'KeyboardAuth(QTEE/devauth): staged {_info["bytes"]} B into __UNIXNU_RO,__firmware (mdt {_info["mdt_bytes"]} B, sha256 {_info["sha256"][:16]})')
+                print(f'KeyboardAuth(QTEE/devauth): staged {_info["bytes"]} B (mdt {_info["mdt_bytes"]} B, sha256 {_info["sha256"][:16]})')
             else:
                 auth_c.write_text('#include <stdint.h>\nconst uint32_t uke_devauth_mdt_size = 0;\nconst uint32_t uke_devauth_image_size = 0;\nconst uint8_t uke_devauth_image[1] __attribute__((section("__DATA_CONST,__const"))) = {0};\n')
             compile_c(auth_c, HID_OUT / 'UkeKeyboardAuthFirmware.o')
@@ -885,28 +866,6 @@ if (KITS / 'ButtonProbe.cpp').is_file():
     compile_cpp(KITS / 'ButtonProbe.cpp', BTN_OUT / 'ButtonProbe.o', ('-Oz', '-I', str(KITS)))
     extra_objects.append(BTN_OUT / 'ButtonProbe.o')
     print('Buttons(SPMI/PDC): compiled ButtonProbe')
-
-# SM7675 DPU 9.x UBWC 4.0 direct-scanout backend + hw.unixnu_dpu_ubwc_scanout sysctl.
-if (KITS / 'UkeDpu9Backend.cpp').is_file():
-    DPU9_OUT = OUT / 'dpu9'
-    DPU9_OUT.mkdir(exist_ok=True)
-    dpu9_inc = KITS.resolve().parent / 'kits/Sm8550Dpu9'
-    compile_cpp(KITS / 'UkeDpu9Backend.cpp', DPU9_OUT / 'UkeDpu9Backend.o',
-                ('-Oz', '-I', str(KITS), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(dpu9_inc)))
-    extra_objects.append(DPU9_OUT / 'UkeDpu9Backend.o')
-    if (KITS / 'UkeDpu9Sysctl.c').is_file():
-        bsd_rec = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_sysctl.o.json').read_text().rstrip().rstrip(','))
-        bsd_cmd = [bsd_rec['arguments'][0], '-xc', str(KITS / 'UkeDpu9Sysctl.c'), '-o', str(DPU9_OUT / 'UkeDpu9Sysctl.o')]
-        skip = False
-        for a in bsd_rec['arguments'][1:]:
-            if skip: skip = False; continue
-            if a in ('-o', '-MF', '-MT', '-MQ', '-c') and a != '-c': skip = True; continue
-            if a == '-c': bsd_cmd.append(a); continue
-            if a.endswith('.c') or a.endswith('.o') or a == '-MD' or a == '-MMD' or a == '-MP' or a.startswith('-Werror'): continue
-            bsd_cmd.append(a)
-        run(bsd_cmd, cwd=bsd_rec['directory'])
-        extra_objects.append(DPU9_OUT / 'UkeDpu9Sysctl.o')
-    print('DPU9(UkeDpu9Backend): compiled SM7675 DPU 9.x UBWC 4.0 backend + sysctl')
 
 # Platform sleep & lid wake coordinator (UkeSleep.cpp -> ArmCpuSleep.h + ButtonProbe + KeyboardProbe + Backlight).
 if (KITS / 'UkeSleep.cpp').is_file():

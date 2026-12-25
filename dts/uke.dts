@@ -73,6 +73,17 @@
         unixnu,adt-name = "wlan";
         status = "okay";
     };
+
+    // Expose Apple Neural Engine device-tree node under /arm-io/ane so CoreML
+    // natively discovers <MLNeuralEngineComputeDevice> backed by SM7675 CDSP NPU
+    // (X1ECdspService ANEDriver/H11ANEIn + x1e-aned + x1e-npud).
+    ane {
+        device_type = "ane";
+        compatible = "ane,t8132";
+        unixnu,adt-name = "ane";
+        ane-type = <0xd0>;
+        status = "okay";
+    };
 };
 
 // AMP/Edge requires an explicit E/P type per core: a missing type becomes SMP and
@@ -80,11 +91,13 @@
 // run on this port. The split is the stock uke one (freq domain 0 / 1 / 2):
 // CPUs 0-2 are the little cluster, 3-7 the big one. Verified against both working references -
 // UniXNU-sheng/dts/sheng.dts:35-42 (macOS) and Allenwdk/UniXNU-uke/dts/uke.dts (iPadOS).
+// Native 26C5035r 3-tier AMP (HAS_MCORE=1, MAX_CPU_CLUSTERS=3):
+// CPUs 0-2 = E (3x A520), CPUs 3-6 = M (4x A720), CPU 7 = P (1x Cortex-X4 prime).
 &cpu0 { unixnu,cluster-type = "E"; };
 &cpu1 { unixnu,cluster-type = "E"; };
 &cpu2 { unixnu,cluster-type = "E"; };
-&cpu3 { unixnu,cluster-type = "P"; };
-&cpu4 { unixnu,cluster-type = "P"; };
-&cpu5 { unixnu,cluster-type = "P"; };
-&cpu6 { unixnu,cluster-type = "P"; };
+&cpu3 { unixnu,cluster-type = "M"; };
+&cpu4 { unixnu,cluster-type = "M"; };
+&cpu5 { unixnu,cluster-type = "M"; };
+&cpu6 { unixnu,cluster-type = "M"; };
 &cpu7 { unixnu,cluster-type = "P"; };

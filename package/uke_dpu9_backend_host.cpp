@@ -196,8 +196,55 @@ int main() {
     assert(mock.mdss[kMdssUbwcStaticReg] == 0x103eu);
     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);
+
+    // 7. SM7675 3-layer hardware composition:
+    //    Layer 0 = 3200x2136 UBWC desktop (VIG0+VIG1)
+    //    Layer 1 = 2000x1000 linear BGRA RGB overlay spanning midline (DMA2+DMA3, skips DMA1)
+    //    Layer 2 = 128x128 linear BGRA hardware cursor spanning midline (single unsplit DMA0 global OUT_XY.x)
+    native_dpu::LayerDesc tri[3]{};
+    tri[0] = ubwcLayer;
+    tri[1].active = true;
+    tri[1].mrEligible = false;
+    tri[1].format = native_dpu::kFmtBgra8;
+    tri[1].stride = 2000u * 4u;
+    tri[1].iova = 0x1c000000u;
+    tri[1].geom = {0u, 0u, 2000u, 1000u, 600u, 400u, 2000u, 1000u};
+    tri[1].surface = {0x940000000ull, 0x940400000ull, 0x940800000ull, 0x1c000000u, 2000u, 5u};
+    tri[2].active = true;
+    tri[2].mrEligible = false;
+    tri[2].format = native_dpu::kFmtBgra8;
+    tri[2].stride = 128u * 4u;
+    tri[2].iova = 0x18000000u;
+    tri[2].geom = {0u, 0u, 128u, 128u, 1560u, 500u, 128u, 128u};
+    tri[2].surface = {0x950000000ull, 0x950004000ull, 0x950008000ull, 0x18000000u, 16u, 6u};
+
+    assert(ops->canScanout(ops->context, tri, 3u));
+    assert(ops->present(ops->context, tri, 3u, false, &hint));
+    // Verify SM7675 pipe assignment: VIG0(0), VIG1(1), DMA0(4), DMA2(6), DMA3(7) — NO VIG2/3(2,3), DMA1(5), DMA5(9).
+    const uint32_t expectedPipes = (1u << 0u) | (1u << 1u) | (1u << 4u) | (1u << 6u) | (1u << 7u);
+    assert(gDpu9.lastPlan.pipeMask == expectedPipes);
+    assert(mock.mdp[sm8550_dpu9::dmaBase(0u) + sm8550_dpu9::kSsppOutXy] == ((500u << 16) | 1560u));
+    assert(mock.mdp[sm8550_dpu9::dmaBase(2u) + sm8550_dpu9::kSsppSrc0Addr] == 0x1c000000u);
+    assert(mock.mdp[sm8550_dpu9::dmaBase(3u) + sm8550_dpu9::kSsppSrc0Addr] == 0x1c000000u);
+    // Same-layout 3-layer fast flip.
+    const uint64_t ffBefore = gDpu9.fastFlips;
+    tri[1].iova = 0x1e000000u;
+    assert(ops->present(ops->context, tri, 3u, true, &hint));
+    assert(gDpu9.fastFlips == ffBefore + 1u);
+    assert(mock.mdp[sm8550_dpu9::dmaBase(2u) + sm8550_dpu9::kSsppSrc0Addr] == 0x1e000000u);
+    assert(mock.mdp[sm8550_dpu9::dmaBase(3u) + sm8550_dpu9::kSsppSrc0Addr] == 0x1e000000u);
+
+    // 8. SM7675 safety guards: scaled overlay (would require non-existent VIG2/3) & UBWC on DMA must be rejected.
+    native_dpu::LayerDesc badScaled[3] = {tri[0], tri[1], tri[2]};
+    badScaled[1].geom.dw = 2400u;
+    assert(!ops->canScanout(ops->context, badScaled, 3u));
+
+    native_dpu::LayerDesc badUbwcDma[3] = {tri[0], tri[1], tri[2]};
+    badUbwcDma[1].ubwc = {true, 139264u, 8192u, 256u, 27582464u};
+    assert(!ops->canScanout(ops->context, badUbwcDma, 3u));
+
     ops->stop(ops->context);
 
-    std::printf("PASS: ShengDpu9Backend host test (2-LM 3200x2136, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, multi-layer, fast-flip, NV12+QSEED4, VFP DCS)\n");
+    std::printf("PASS: ShengDpu9Backend host test (2-LM 3200x2136, mainline UBWC 4.0/4.3, SM7675 3-layer VIG0/1+DMA2/3+DMA0, safety guards, fast-flip, NV12+QSEED4, VFP DCS)\n");
     return 0;
 }

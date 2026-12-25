@@ -20,8 +20,12 @@ enum UkeGunyahSelector {
     kUkeGunyahSelVcpuRunEx      = 6, // in[4]: vcpu_idx, d0, d1, d2 -> out[5]: hyp_err, state, d0, d1, d2
     kUkeGunyahSelGetVmResources = 7, // out[4]: vcpu_count, doorbell_tx_count, flags, max_shm_size
     kUkeGunyahSelDoorbellRing   = 8, // in[2]: label_or_idx (bit63=1 -> match label, else idx), irq_mask -> out[1]: hyp_err
-    kUkeGunyahSelCount          = 9,
+    // ABI v2.1 runtime pool control (reclaim idle pool back to macOS or reserve on demand):
+    kUkeGunyahSelPoolControl    = 9, // in[1]: target_mb (UKE_GUNYAH_POOL_QUERY=~0ULL query, 0 release, 2..512 reserve) -> out[3]: pool_bytes, chunk_count, in_use
+    kUkeGunyahSelCount          = 10,
 };
+
+#define UKE_GUNYAH_POOL_QUERY        (~0ULL)
 
 #define UKE_GUNYAH_BELL_BY_LABEL_BIT (1ULL << 63)
 
@@ -31,10 +35,10 @@ enum UkeGunyahMemType {
     kUkeGunyahMemTypeRam = 1, // MEM_SHARE main Guest RAM (zero-copy single-chunk mapping for virtio DMA)
 };
 
-// Defaults & limits (ABI v2: 512 MiB RAM via MEM_APPEND, 16 MiB SHM DMA pool, 4 vCPUs, 8 Doorbells)
+// Defaults & limits (ABI v2.1: up to 2048 MiB RAM via pseudo-CMA / MEM_APPEND, 16 MiB SHM DMA pool, 4 vCPUs, 8 Doorbells)
 #define UKE_GUNYAH_DEFAULT_IPA_BASE  0x80000000ULL
 #define UKE_GUNYAH_DEFAULT_RAM_SIZE  (2ULL * 1024ULL * 1024ULL)
-#define UKE_GUNYAH_MAX_RAM_SIZE      (512ULL * 1024ULL * 1024ULL)
+#define UKE_GUNYAH_MAX_RAM_SIZE      (2048ULL * 1024ULL * 1024ULL)
 #define UKE_GUNYAH_DEFAULT_SHM_SIZE  16384ULL
 #define UKE_GUNYAH_MAX_SHM_SIZE      (16ULL * 1024ULL * 1024ULL)
 #define UKE_GUNYAH_MAX_VCPUS         4u

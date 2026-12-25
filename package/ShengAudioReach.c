@@ -204,12 +204,25 @@ uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, ui
     return finish(&w);
 }
 
+static void pcm_word_q(const ArFormat *f, uint16_t *word_bits, uint16_t *qfmt)
+{
+    if (f->bits == 24u) {
+        *word_bits = 32u;
+        *qfmt = 23u;
+    } else {
+        *word_bits = f->bits;
+        *qfmt = (uint16_t)(f->bits - 1u);
+    }
+}
+
 /* PCM output format of a decoder, converter or encoder. */
 static void pcm_output(W *w, uint32_t iid, const ArFormat *f, uint32_t interleaving)
 {
+    uint16_t word_bits = f->bits, qfmt = (uint16_t)(f->bits - 1u);
+    pcm_word_q(f, &word_bits, &qfmt);
     const uint32_t at = param_begin(w, iid, PARAM_PCM_OUTPUT);
     put32(w, 1); put32(w, MEDIA_PCM); put32(w, (16u + f->channels + 3u) & ~3u);
-    put16(w, f->bits); put16(w, 1); put16(w, f->bits); put16(w, f->bits - 1u); put16(w, 1); put16(w, interleaving); put16(w, 0);
+    put16(w, f->bits); put16(w, 1); put16(w, word_bits); put16(w, qfmt); put16(w, 1); put16(w, interleaving); put16(w, 0);
     put16(w, f->channels);
     channel_map(w, f->channels);
     param_end(w, at);
@@ -412,12 +425,14 @@ uint32_t ar_config_uke_playback_stream(uint8_t *o, uint32_t c, uint32_t p, uint3
     cmd_payload_end(&w, cmd); return finish(&w);
 }
 uint32_t ar_config_uke_playback_shmem(uint8_t *o, uint32_t c, uint32_t p, uint32_t t, const ArFormat *f) {
+    uint16_t word_bits = f->bits, qfmt = (uint16_t)(f->bits - 1u);
+    pcm_word_q(f, &word_bits, &qfmt);
     W w; begin(&w, o, c, p, AR_IID_UKE_SHMEM, t, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, AR_IID_UKE_SHMEM, PARAM_MEDIA_FORMAT);
     const uint32_t body = align8(12u + 16u + f->channels);
     put32(&w, 1); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
-    put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
+    put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, word_bits); put16(&w, qfmt); put16(&w, 1);
     put16(&w, f->channels); channel_map(&w, f->channels);
     param_end(&w, at); cmd_payload_end(&w, cmd); return finish(&w);
 }

@@ -20,11 +20,20 @@
 #include "UkeGunyahAbi.h"
 
 extern "C" void uke_gunyah_service_publish(void) __attribute__((weak_import));
+extern "C" void uke_cdsp_service_publish(void) __attribute__((weak_import));
+extern "C" uint64_t uke_gunyah_cma_info(void) __attribute__((weak_import));
+extern "C" kern_return_t uke_gunyah_cma_alloc_contig(uint64_t size_bytes,
+                                                     uint64_t *phys_out,
+                                                     uint64_t *va_out,
+                                                     void **handle_out) __attribute__((weak_import));
+extern "C" void uke_gunyah_cma_free_contig(void *handle) __attribute__((weak_import));
 
-static constexpr unsigned kMaxGuestChunks = 64u;
+static constexpr unsigned kMaxGuestChunks = 512u;
+static constexpr unsigned kMaxPoolChunks  = 64u;
 
 struct UkeGunyahChunk {
     IOBufferMemoryDescriptor *buf;
+    void *cmaHandle;
     uint64_t phys;
     uint8_t *va;
     uint64_t size;
@@ -32,6 +41,7 @@ struct UkeGunyahChunk {
     bool prepared;
     bool scmAssigned;
     bool fromPool;
+    bool fromCma;
 };
 
 struct UkeGunyahVm {
@@ -163,7 +173,7 @@ struct GunyahEnv {
     IOBufferMemoryDescriptor *scmBuf;
     uint64_t scmPhys;
     uint8_t *scmVa;
-    UkeGunyahChunk pool[kMaxGuestChunks];
+    UkeGunyahChunk pool[kMaxPoolChunks];
     unsigned poolCount;
     uint64_t poolBytes;
     bool poolInUse;
@@ -957,7 +967,12 @@ void teardownVmLocked(UkeGunyahVm *vm, uint64_t *maskOut, int32_t *lastErrOut) {
             }
         }
         if (!chunkUnassigned) allMainUnassigned = false;
-        if (!c.fromPool && c.buf && mainReclaimed && chunkUnassigned) {
+        if (c.fromCma && c.cmaHandle && mainReclaimed && chunkUnassigned) {
+            if (uke_gunyah_cma_free_contig) uke_gunyah_cma_free_contig(c.cmaHandle);
+            c.cmaHandle = nullptr;
+            c.va = nullptr;
+            c.phys = 0;
+        } else if (!c.fromPool && c.buf && mainReclaimed && chunkUnassigned) {
             if (c.prepared) c.buf->complete();
             c.buf->release();
             c.buf = nullptr;
@@ -1072,7 +1087,10 @@ IOReturn uke_gunyah_vm_create(uint64_t ramSize, uint64_t shmSize, uint64_t ipaBa
             vm->usesPool = false;
         }
         for (unsigned i = 0; i < vm->chunkCount; ++i) {
-            if (!vm->chunks[i].fromPool && vm->chunks[i].buf) {
+            if (vm->chunks[i].fromCma && vm->chunks[i].cmaHandle) {
+                if (uke_gunyah_cma_free_contig) uke_gunyah_cma_free_contig(vm->chunks[i].cmaHandle);
+                vm->chunks[i].cmaHandle = nullptr;
+            } else if (!vm->chunks[i].fromPool && vm->chunks[i].buf) {
                 if (vm->chunks[i].prepared) vm->chunks[i].buf->complete();
                 vm->chunks[i].buf->release();
                 vm->chunks[i].buf = nullptr;
@@ -1081,10 +1099,65 @@ IOReturn uke_gunyah_vm_create(uint64_t ramSize, uint64_t shmSize, uint64_t ipaBa
         vm->chunkCount = 0;
     };
 
-    // Fast path: borrow from early-boot pre-reserved physical pool (immune to macOS RAM fragmentation).
+    // Fast path 0: XNU pseudo-CMA (opt-in via uke-gunyah-cma.patch + gunyah-cma-mb=2048).
+    // Allocates 64 MiB -> 2 MiB contiguous chunks monotonically via cpm_allocate() + vm_page_relocate()
+    // and returns 100% of pages to macOS immediately on VM destroy.
     uint64_t allocated = 0;
+    const uint64_t cmaCap = (uke_gunyah_cma_info && uke_gunyah_cma_alloc_contig && uke_gunyah_cma_free_contig)
+        ? uke_gunyah_cma_info() : 0ULL;
+    if (cmaCap >= ramSize) {
+        static constexpr uint64_t kCmaSizes[6] = {
+            64ULL * 1024 * 1024, 32ULL * 1024 * 1024,
+            16ULL * 1024 * 1024,  8ULL * 1024 * 1024,
+             4ULL * 1024 * 1024,  2ULL * 1024 * 1024
+        };
+        unsigned start_ci = 0;
+        while (allocated < ramSize && vm->chunkCount < kMaxGuestChunks) {
+            const uint64_t rem = ramSize - allocated;
+            uint64_t cpa = 0, cva = 0;
+            void *ch = nullptr;
+            uint64_t got = 0;
+            for (unsigned ci = start_ci; ci < 6u; ++ci) {
+                const uint64_t sz = kCmaSizes[ci];
+                if (sz > rem) continue;
+                if (uke_gunyah_cma_alloc_contig(sz, &cpa, &cva, &ch) == KERN_SUCCESS && ch && cpa && cva) {
+                    got = sz;
+                    break;
+                }
+                // Monotonic downgrade: don't retry exhausted larger chunk sizes on every iteration.
+                start_ci = ci + 1u;
+            }
+            if (got == 0) break;
+            memset(reinterpret_cast<void *>(cva), 0, static_cast<size_t>(got));
+            UkeGunyahChunk &c = vm->chunks[vm->chunkCount++];
+            c.buf = nullptr;
+            c.cmaHandle = ch;
+            c.phys = cpa;
+            c.va = reinterpret_cast<uint8_t *>(cva);
+            c.size = got;
+            c.guestOff = allocated;
+            c.prepared = true;
+            c.scmAssigned = false;
+            c.fromPool = false;
+            c.fromCma = true;
+            allocated += got;
+        }
+        IOLog("UKE GUNYAH: CMA alloc target=%lluM got=%lluM chunks=%u (cap=%lluM)\n",
+              static_cast<unsigned long long>(ramSize >> 20),
+              static_cast<unsigned long long>(allocated >> 20),
+              vm->chunkCount,
+              static_cast<unsigned long long>(cmaCap >> 20));
+        if (allocated < ramSize) {
+            // Fail fast instead of falling into slow 512-chunk IOBufferMemoryDescriptor scans.
+            freeAllChunks();
+            IOFree(vm, sizeof(*vm));
+            return kIOReturnNoMemory;
+        }
+    }
+
+    // Fast path 1: borrow from pre-reserved physical pool (up to ramSize) and dynamically top-up any remainder.
     IOLockLock(gEnv.lock);
-    if (!gEnv.poolInUse && gEnv.poolCount > 0 && gEnv.poolBytes >= ramSize) {
+    if (allocated < ramSize && !gEnv.poolInUse && gEnv.poolCount > 0) {
         gEnv.poolInUse = true;
         vm->usesPool = true;
         for (unsigned i = 0; i < gEnv.poolCount && allocated < ramSize && vm->chunkCount < kMaxGuestChunks; ++i) {
@@ -1110,22 +1183,24 @@ IOReturn uke_gunyah_vm_create(uint64_t ramSize, uint64_t shmSize, uint64_t ipaBa
         }
     }
 
-    // Fallback: allocate Guest RAM dynamically in scatter-gather chunks (8 MiB -> 4 MiB -> 2 MiB)
+    // Fallback: allocate remaining Guest RAM dynamically in scatter-gather chunks
+    // (8 MiB -> 4 MiB -> 2 MiB -> 1 MiB -> 512 KiB -> 256 KiB -> 128 KiB) to survive host RAM fragmentation.
+    static constexpr uint64_t kDynSizes[7] = {
+        8ULL * 1024 * 1024, 4ULL * 1024 * 1024, 2ULL * 1024 * 1024,
+        1ULL * 1024 * 1024, 512ULL * 1024,      256ULL * 1024,
+        128ULL * 1024
+    };
     while (allocated < ramSize && vm->chunkCount < kMaxGuestChunks) {
         const uint64_t rem = ramSize - allocated;
-        const uint64_t trySizes[3] = {
-            (rem >= 8ULL * 1024 * 1024) ? (8ULL * 1024 * 1024) : rem,
-            (rem >= 4ULL * 1024 * 1024) ? (4ULL * 1024 * 1024) : rem,
-            2ULL * 1024 * 1024
-        };
         IOBufferMemoryDescriptor *buf = nullptr;
         uint64_t gotSize = 0;
-        for (unsigned ti = 0; ti < 3; ++ti) {
-            const uint64_t sz = trySizes[ti];
+        for (unsigned ti = 0; ti < 7u; ++ti) {
+            const uint64_t sz = kDynSizes[ti];
             if (sz > rem || sz == 0) continue;
-            if (ti > 0 && sz == trySizes[ti - 1]) continue;
-            buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task, kOpts, static_cast<mach_vm_size_t>(sz), 0x0000000FFFE00000ULL);
+            if (sz >= 2ULL * 1024 * 1024) {
+                buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                    kernel_task, kOpts, static_cast<mach_vm_size_t>(sz), 0x0000000FFFE00000ULL);
+            }
             if (!buf) {
                 buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                     kernel_task, kOpts, static_cast<mach_vm_size_t>(sz), 0x0000000FFFFFF000ULL);
@@ -1160,6 +1235,7 @@ IOReturn uke_gunyah_vm_create(uint64_t ramSize, uint64_t shmSize, uint64_t ipaBa
         c.guestOff = allocated;
         c.prepared = true;
         c.scmAssigned = false;
+        c.fromPool = false;
         allocated += gotSize;
     }
     if (allocated < ramSize) {
@@ -1491,6 +1567,104 @@ IOReturn uke_gunyah_vm_doorbell_ring(UkeGunyahVm *vm, uint64_t key, uint64_t mas
     return kIOReturnSuccess;
 }
 
+IOReturn uke_gunyah_pool_control(uint64_t targetMb, uint64_t out3[3]) {
+    if (!gEnv.ready || !gEnv.lock) return kIOReturnNotReady;
+    IOLockLock(gEnv.lock);
+    if (targetMb == UKE_GUNYAH_POOL_QUERY) {
+        if (out3) {
+            out3[0] = gEnv.poolBytes;
+            out3[1] = gEnv.poolCount;
+            out3[2] = gEnv.poolInUse ? 1ULL : 0ULL;
+        }
+        IOLockUnlock(gEnv.lock);
+        return kIOReturnSuccess;
+    }
+    if (gEnv.poolInUse) {
+        if (out3) {
+            out3[0] = gEnv.poolBytes;
+            out3[1] = gEnv.poolCount;
+            out3[2] = 1ULL;
+        }
+        IOLockUnlock(gEnv.lock);
+        return kIOReturnBusy;
+    }
+    // Mark pool busy while resizing outside gEnv.lock so IOBufferMemoryDescriptor may sleep safely.
+    gEnv.poolInUse = true;
+    IOLockUnlock(gEnv.lock);
+
+    if (targetMb > 512ULL) targetMb = 512ULL;
+    const uint64_t targetBytes = targetMb * 1024ULL * 1024ULL;
+
+    // Shrink or completely reclaim pool back to macOS
+    while (gEnv.poolCount > 0 && (targetBytes == 0 || gEnv.poolBytes > targetBytes)) {
+        UkeGunyahChunk &pc = gEnv.pool[--gEnv.poolCount];
+        if (pc.buf) {
+            if (pc.prepared) pc.buf->complete();
+            pc.buf->release();
+            pc.buf = nullptr;
+        }
+        gEnv.poolBytes = (gEnv.poolBytes >= pc.size) ? (gEnv.poolBytes - pc.size) : 0;
+        memset(&pc, 0, sizeof(pc));
+    }
+
+    // Grow pool on demand using decreasing contiguous chunk sizes down to 128 KiB
+    if (targetBytes > gEnv.poolBytes) {
+        const IOOptionBits kPoolOpts =
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
+            static_cast<IOOptionBits>(kIODirectionInOut);
+        static constexpr uint64_t kGrowSizes[10] = {
+            64ULL * 1024 * 1024, 32ULL * 1024 * 1024, 16ULL * 1024 * 1024,
+             8ULL * 1024 * 1024,  4ULL * 1024 * 1024,  2ULL * 1024 * 1024,
+             1ULL * 1024 * 1024, 512ULL * 1024,       256ULL * 1024,
+            128ULL * 1024
+        };
+        while (gEnv.poolBytes < targetBytes && gEnv.poolCount < kMaxPoolChunks) {
+            const uint64_t rem = targetBytes - gEnv.poolBytes;
+            IOBufferMemoryDescriptor *pbuf = nullptr;
+            uint64_t got = 0;
+            for (unsigned ci = 0; ci < 10u; ++ci) {
+                const uint64_t sz = kGrowSizes[ci];
+                if (sz > rem) continue;
+                if (sz >= 2ULL * 1024 * 1024) {
+                    pbuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                        kernel_task, kPoolOpts, static_cast<mach_vm_size_t>(sz), 0x0000000FFFE00000ULL);
+                }
+                if (!pbuf) {
+                    pbuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                        kernel_task, kPoolOpts, static_cast<mach_vm_size_t>(sz), 0x0000000FFFFFF000ULL);
+                }
+                if (pbuf) { got = sz; break; }
+            }
+            if (!pbuf) break;
+            if (pbuf->prepare() != kIOReturnSuccess) { pbuf->release(); break; }
+            IOByteCount seg = 0;
+            const uint64_t pa = static_cast<uint64_t>(pbuf->getPhysicalSegment(0, &seg));
+            uint8_t *va = static_cast<uint8_t *>(pbuf->getBytesNoCopy());
+            if (!va || pa == 0 || seg < got) { pbuf->complete(); pbuf->release(); break; }
+            UkeGunyahChunk &pc = gEnv.pool[gEnv.poolCount++];
+            pc.buf = pbuf;
+            pc.phys = pa;
+            pc.va = va;
+            pc.size = got;
+            pc.guestOff = gEnv.poolBytes;
+            pc.prepared = true;
+            pc.scmAssigned = false;
+            pc.fromPool = true;
+            gEnv.poolBytes += got;
+        }
+    }
+
+    IOLockLock(gEnv.lock);
+    gEnv.poolInUse = false;
+    if (out3) {
+        out3[0] = gEnv.poolBytes;
+        out3[1] = gEnv.poolCount;
+        out3[2] = 0ULL;
+    }
+    IOLockUnlock(gEnv.lock);
+    return kIOReturnSuccess;
+}
+
 IOReturn uke_gunyah_vm_destroy(UkeGunyahVm *vm, uint64_t out2[2]) {
     if (!vm) return kIOReturnSuccess;
     uint64_t mask = 0;
@@ -1624,17 +1798,17 @@ void probeThread(void *arg, wait_result_t) {
     gEnv.hostVmid = hostVmid;
     gEnv.ready = (gEnv.lock != nullptr && gEnv.scmVa != nullptr && liveCapOk && idUse.a0 != 0);
 
-    // Pre-reserve contiguous physical RAM pool at early boot (default 64 MiB) before macOS fragments RAM.
+    // Pre-reserve contiguous physical RAM pool at early boot (default 64 MiB; boot-arg gunyah-pool-mb=0..512).
     unsigned poolMb = 64u;
     PE_parse_boot_argn("gunyah-pool-mb", &poolMb, sizeof(poolMb));
-    if (poolMb > 256u) poolMb = 256u;
+    if (poolMb > 512u) poolMb = 512u;
     if (gEnv.ready && poolMb >= 2u) {
         const uint64_t targetBytes = static_cast<uint64_t>(poolMb) * 1024ULL * 1024ULL;
         const uint64_t candSizes[6] = {
             64ULL * 1024 * 1024, 32ULL * 1024 * 1024, 16ULL * 1024 * 1024,
              8ULL * 1024 * 1024,  4ULL * 1024 * 1024,  2ULL * 1024 * 1024
         };
-        while (gEnv.poolBytes < targetBytes && gEnv.poolCount < kMaxGuestChunks) {
+        while (gEnv.poolBytes < targetBytes && gEnv.poolCount < kMaxPoolChunks) {
             const uint64_t rem = targetBytes - gEnv.poolBytes;
             IOBufferMemoryDescriptor *pbuf = nullptr;
             uint64_t got = 0;
@@ -1683,11 +1857,32 @@ void probeThread(void *arg, wait_result_t) {
     if (gEnv.ready && uke_gunyah_service_publish) {
         uke_gunyah_service_publish();
     }
+    if (uke_cdsp_service_publish) {
+        uke_cdsp_service_publish();
+    }
 
     thread_terminate(current_thread());
 }
 
 } // namespace
+
+extern "C" int uke_scm_assign_global_sync_cdsp(void) {
+    static bool sAssigned = false;
+    if (sAssigned) return 0;
+    if (!gEnv.lock || !gEnv.scmVa || !gEnv.scmPhys) return -19;
+    IOLockLock(gEnv.lock);
+    const uint32_t srcVmid = 3u;                  // QCOM_SCM_VMID_HLOS
+    const uint32_t dstVmids[2] = { 3u, 30u };     // HLOS (3) + CDSP (30 / 0x1e)
+    const uint32_t dstPerms[2] = { 6u, 6u };      // RW (6)
+    const Sm7675ScmResult r = doScmAssignMultiLocked(
+        0x82600000ULL, 0x00100000ULL, &srcVmid, 1u, dstVmids, dstPerms, 2u);
+    IOLockUnlock(gEnv.lock);
+    if (r.x0 == 0 && r.x1 == 0) {
+        sAssigned = true;
+        return 0;
+    }
+    return static_cast<int>(r.x0 ? r.x0 : -1);
+}
 
 extern "C" void uke_gunyah_probe(void) {
     unsigned mode = 0;

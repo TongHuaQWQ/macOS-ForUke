@@ -1759,14 +1759,14 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned activeFloorCfg = bootArg("sheng-gpu-dcvs-active", bootArg("gpu-dcvs-active", 6));
     if (activeFloorCfg < floor) activeFloorCfg = floor;
     if (activeFloorCfg > kGpuTop) activeFloorCfg = kGpuTop;
-    unsigned idleMs = bootArg("sheng-gpu-dcvs-idle-ms", bootArg("gpu-dcvs-idle-ms", 400));
+    unsigned idleMs = bootArg("sheng-gpu-dcvs-idle-ms", bootArg("gpu-dcvs-idle-ms", 600));
     if (idleMs < 80) idleMs = 80;
     if (idleMs > 5000) idleMs = 5000;
     unsigned maxC = bootArg("sheng-gpu-dcvs-max-c", bootArg("gpu-dcvs-max-c", 95));
     if (maxC < 70) maxC = 70;
     if (maxC > 105) maxC = 105;
     const int32_t maxMc = (int32_t)maxC * 1000;
-    const int32_t hystMc = 5000;
+    const int32_t hystMc = 6000;
     const uint64_t idleNs = (uint64_t)idleMs * 1000000ull;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
     uint32_t sel = 0;
@@ -1794,7 +1794,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", bootArg("gpu-dcvs-boost-ms", 600)) * 1000000, &boostAbs);
-    nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    nanoseconds_to_absolutetime(120000000ull, &wakeAbs);
     auto hidActivity = []() -> uint32_t {
         uint32_t c = native_hid_input_events[6];
         if (&native_keyboard_hid_stats)
@@ -1854,7 +1854,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const unsigned activeFloor = activeFloorCfg;
         unsigned want = cur, reason = 0;
         bool rested = false;
-        if (sumBusy * 100 > sumNs * 82 || runNs >= 40000000ull || displayBound) {
+        if (sumBusy * 100 > sumNs * 70 || runNs >= 16000000ull || displayBound) {
             want = kGpuTop; reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10); reason = 2;
@@ -1897,12 +1897,13 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (gpuMc >= maxMc) thermalCooling = true;
             else if (gpuMc <= maxMc - hystMc) thermalCooling = false;
             if (thermalCooling) {
-                effTop = floor < kGpuTop ? floor + 1 : floor;
+                effTop = activeFloor > floor ? activeFloor : (floor < kGpuTop ? floor + 1 : floor);
             } else if (gpuMc > maxMc - hystMc) {
                 const int32_t over = gpuMc - (maxMc - hystMc);
-                const unsigned spanLvl = kGpuTop > floor ? (kGpuTop - floor) : 0u;
+                const unsigned coolFloor = activeFloor > floor ? activeFloor : floor;
+                const unsigned spanLvl = kGpuTop > coolFloor ? (kGpuTop - coolFloor) : 0u;
                 const unsigned drop = (unsigned)(((int64_t)over * spanLvl) / hystMc);
-                effTop = drop < spanLvl ? (kGpuTop - drop) : floor;
+                effTop = drop < spanLvl ? (kGpuTop - drop) : coolFloor;
             }
             if (want > effTop) { want = effTop; ++thermalCaps; }
         }

@@ -49,7 +49,7 @@ extern void console_write_unbuffered(char);
 /* ------------------------------------------------------------------ */
 /* Console mirror ring: any context, best effort, never waits.        */
 
-#define PURing_SIZE   (256 * 1024)
+#define PURing_SIZE   (128 * 1024)
 #define PURing_MASK   (PURing_SIZE - 1)
 
 static struct {

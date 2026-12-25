@@ -36,6 +36,7 @@ void sheng_fw_close(void *handle);
 extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
 extern "C" {extern volatile int32_t native_qrtr_stats[16]; extern char native_qrtr_text[96];}
 extern "C" {extern volatile int32_t native_ssc_stats[8]; extern char native_ssc_text[160];}
+extern "C" {extern volatile int32_t native_als_stats[8]; extern char native_als_text[192];}
 
 namespace {
 enum Stage {
@@ -400,6 +401,9 @@ void serviceGlink() {
                 res->setProperty("UkeQrtrServices", native_qrtr_text);
                 res->setProperty("UkeAdspUnknownGlink", gGlink.unknown_names);
                 res->setProperty("UkeSscDiag", native_ssc_text);
+                res->setProperty("UkeAlsDiag", native_als_text);
+                res->setProperty("UkeAlsLuxMilli", (unsigned long long)(uint32_t)native_als_stats[2], 32);
+                res->setProperty("UkeAlsCctMilli", (unsigned long long)(uint32_t)native_als_stats[3], 32);
                 res->setProperty("UkeOrientState", (unsigned long long)(uint32_t)native_ssc_stats[3], 32);
                 res->setProperty("UkeOrientSeq", (unsigned long long)(uint32_t)oriSeq, 32);
             }

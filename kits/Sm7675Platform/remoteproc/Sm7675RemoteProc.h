@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "QcomSmem.h"
 
-enum class Sm7675Remote : unsigned { Wpss, Adsp, Video };
+enum class Sm7675Remote : unsigned { Wpss, Adsp, Video, Cdsp, CdspBus };
 
 struct Sm7675RpmhVote {
     uint32_t address;
