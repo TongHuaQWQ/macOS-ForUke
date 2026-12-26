@@ -53,7 +53,19 @@ git clone https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
 git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
 ```
 
-### 2.3 配置本机路径与拉取 Feeds
+### 2.3 提取设备固件与准备 Apple 系统输入
+
+所有私有文件均保存在本地被 `.gitignore` 忽略的目录（如 `.cache/firmware/`），并按 [`proprietary-files.txt`](proprietary-files.txt) 中的 SHA-256 清单校验：
+
+1. **从本机原厂分区备份或小米官方线刷包提取高通 / 板级固件**：
+   - 从你自己的小米平板 7 (`uke`) 备份（TWRP / root `adb`）或官方 Fastboot 线刷包中解出 `boot_a.img`、`vendor_boot_a.img`、`vendor_a.img`、`odm_a.img`、`modem_a.img`、`bluetooth_a.img`、`dsp_a.img`（可用 `payload-dumper-go`、`7z`、`mount -o loop` 或 `fsck.erofs --extract` 解包）。
+   - 对照 [`proprietary-files.txt`](proprietary-files.txt) 放置固件（`/vendor/firmware` 与 `/odm/firmware` 下的 GPU 三件套 `gen71100_gmu.bin` / `gen71100_sqe.fw` / `gen71100_zap.mbn`、触控固件 `novatek_nt36532_o82_fw_{csot,tm}.bin`、Iris VPU `vpu30_2v.mbn`、WCN6750 Wi-Fi、蓝牙 `msbtfw12.*`/`msnv12.bin` 以及 `/vendor/etc/sensors/config` + `/odm/etc/sensors/config`），或使用 UniXNU 自带的 `scripts/extract-files.py`。
+2. **准备 Apple macOS 27.3 (`26C5035r`) 输入**：
+   - 按 [UniXNU 官方构建指南](https://unixnu.com/zh/building) 获取对应版本的官方 IPSW，解出解压后的 `kernelcache` 与 `static-trustcache.bin`，在 macOS 宿主机生成 Data seed 并记录本机 `unique-chip-id`。
+3. **配合 AI 编程助手（Agent）快速搭建**：
+   - 如果你使用 AI 助手（Claude Code、Codex、Cursor、Antigravity 等）辅助编译，可直接让 AI 先阅读本仓的 `AGENTS.md`、`proprietary-files.txt`、`board.toml`、`local.toml.example` 以及 [UniXNU 官方构建文档](https://unixnu.com/zh/building)，再指向你本地的原厂线刷包/备份目录，让 AI 自动完成固件解包、SHA-256 核验与 `local.toml` 路径填写（切勿让 AI 将任何私有二进制提交进 Git）。
+
+### 2.4 配置本机路径与拉取 Feeds
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -65,7 +77,7 @@ cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
 ./unixnu fetch -D ../UniXNU-uke-macOS
 ```
 
-### 2.4 编译内核、打包 Payload 与 `vendor_boot`
+### 2.5 编译内核、打包 Payload 与 `vendor_boot`
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -91,7 +103,7 @@ cd ~/unixnu-work/UniXNU
 
 > **NativeMetal A732 二期特化前端**：可从 [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal) 的 `feat/uke-a732-v2-perf`（`211c5f8`）分支编译，按 4 KiB CodeDirectory 签名后将其 CDHash 追加进本地 trust cache 并打入 `gpuaddon`，再执行 `build payload`。
 
-### 2.5 编译配套 UEFI `boot.img`（16K 32 MiB 对齐）
+### 2.6 编译配套 UEFI `boot.img`（16K 32 MiB 对齐）
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -106,7 +118,7 @@ cd ~/unixnu-work/UniXNU
   -o out/boot-uke-16k.img
 ```
 
-### 2.6 刷入与回退 Android
+### 2.7 刷入与回退 Android
 
 `boot.img`（UEFI）与 `vendor_boot`（payload）必须**成对刷写**；日常升级**切勿擦除 `userdata`**：
 

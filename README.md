@@ -52,7 +52,19 @@ git clone https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
 git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
 ```
 
-### 2.3 Configure & Fetch Feeds
+### 2.3 Extract Device Firmware & Prepare Apple Inputs
+
+All proprietary files stay local under `.cache/firmware/` (gitignored) and are verified by SHA-256 against [`proprietary-files.txt`](proprietary-files.txt):
+
+1. **Extract Qualcomm / Board Firmware from Your `uke` Stock ROM or Backup**:
+   - Pull `boot_a.img`, `vendor_boot_a.img`, `vendor_a.img`, `odm_a.img`, `modem_a.img`, `bluetooth_a.img`, and `dsp_a.img` from your own tablet (via TWRP / root `adb`) or an official Xiaomi Pad 7 (`uke`) Fastboot ROM (`payload-dumper-go` / `7z` / `mount -o loop` / `fsck.erofs --extract`).
+   - Place the required blobs per [`proprietary-files.txt`](proprietary-files.txt) (GPU triplet `gen71100_gmu.bin` / `gen71100_sqe.fw` / `gen71100_zap.mbn` from `/vendor/firmware` & `/odm/firmware`, Novatek touch firmware `novatek_nt36532_o82_fw_{csot,tm}.bin`, Iris VPU `vpu30_2v.mbn`, WCN6750 Wi-Fi, BT `msbtfw12.*`/`msnv12.bin`, and `/vendor/etc/sensors/config` + `/odm/etc/sensors/config`), or run UniXNU's `scripts/extract-files.py`.
+2. **Prepare Apple macOS 27.3 (`26C5035r`) Inputs**:
+   - Follow the [UniXNU Official Building Guide](https://unixnu.com/building) to obtain the matching IPSW, extract the decompressed `kernelcache` & `static-trustcache.bin`, prepare your owner Data seed on a macOS host, and record your board's `unique-chip-id`.
+3. **Using an AI Coding Assistant (Agent) to Set Up**:
+   - If you use an AI assistant (Claude Code, Codex, Cursor, Antigravity, etc.) to assist with extraction and building, ask it to read `AGENTS.md`, `proprietary-files.txt`, `board.toml`, `local.toml.example`, and [unixnu.com/building](https://unixnu.com/building) first. It can automate extracting blobs from your local stock ROM/backup, verify every SHA-256 against `proprietary-files.txt`, and populate your local `local.toml` — while keeping all proprietary binaries strictly outside Git.
+
+### 2.4 Configure & Fetch Feeds
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -65,7 +77,7 @@ cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
 ./unixnu fetch -D ../UniXNU-uke-macOS
 ```
 
-### 2.4 Build Kernel, Payload & `vendor_boot`
+### 2.5 Build Kernel, Payload & `vendor_boot`
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -91,7 +103,7 @@ cd ~/unixnu-work/UniXNU
 
 > **NativeMetal A732 v2 Frontend**: Build from [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal) branch `feat/uke-a732-v2-perf` (`211c5f8`), sign with 4 KiB CodeDirectory, append its CDHash into your local trust cache, and pack into `gpuaddon` before running `build payload`.
 
-### 2.5 Build Paired UEFI `boot.img` (32 MiB-Aligned for 16K)
+### 2.6 Build Paired UEFI `boot.img` (32 MiB-Aligned for 16K)
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -106,7 +118,7 @@ cd ~/unixnu-work/UniXNU
   -o out/boot-uke-16k.img
 ```
 
-### 2.6 Flash & Return to Android
+### 2.7 Flash & Return to Android
 
 Always flash **paired** `boot` (UEFI) and `vendor_boot` (payload). **Do not wipe `userdata`** unless initializing the macOS root/Data image for the first time:
 
