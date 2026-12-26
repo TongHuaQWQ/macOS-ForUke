@@ -254,9 +254,9 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 # virtual timer instead of asserting ipending==true (prevents silent panic on sleep resume).
 ../xnu-12377/uke-idle-timer-rearm.patch
 
-# macos-awdl-wifip2pd-unblock: remove /usr/libexec/wifip2pd from native_deny_exec so
-# real macOS 27 wifip2pd starts and drives awdl0 / AirDrop.
-../xnu-12377/macos-awdl-wifip2pd-unblock.patch
+# macos-awdl-wifip2pd-unblock: superseded — macos-droidvm-k27-parity.patch in
+# TongHuaQWQ/UniXNU@macos already omits /usr/libexec/wifip2pd from native_deny_exec.
+# ../xnu-12377/macos-awdl-wifip2pd-unblock.patch
 
 # uke-shutdown-howto: publish reboot_kernel(howto) before kIOMessageSystemPagingOff so
 # UkeSleep's shutdown watchdog distinguishes RB_HALT (PSCI SYSTEM_OFF) vs reboot (SYSTEM_RESET).
