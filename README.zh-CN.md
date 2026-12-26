@@ -1,14 +1,15 @@
-# macOS-ForUke（小米平板 7 / POCO Pad X1 · `uke`, SM7675）
+# UniXNU-uke-macOS（小米平板 7 / POCO Pad X1 · `uke`, SM7675）
 
-> **当前主推版本：原生 16 KiB 页内核（`exp16k-r81b`，2026-12-26）** —— 全部主力特性、性能突破与日常适配均已全面切换至 **原生 16 KiB ARM64 页（`hw.pagesize = 16384`）**，4 KiB 仅保留作兼容参考。
+> **当前主推版本：原生 16 KiB 页内核（`exp16k-r81b`，2026-12-26）** —— 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 在 **Xiaomi Pad 7 / POCO Pad X1（`uke`，骁龙 7+ Gen 3 / SM7675，Adreno 732，8 GiB RAM）** 上通过 UEFI **裸机原生运行 macOS 27.3（`26C5035r`）**。**非模拟器、非远程桌面**，全部主力特性与性能突破均基于 **原生 16 KiB ARM64 页（`hw.pagesize = 16384`）**，4 KiB 仅保留作兼容参考。
 
-[English](README.md)
+[English (README.md)](README.md) · [UniXNU 官方构建文档](https://unixnu.com/zh/building) · [设备仓规范](https://unixnu.com/zh/porting/device-repository)
 
-基于 **UniXNU**（format-2 设备仓架构）在 **Xiaomi Pad 7 / POCO Pad X1（`uke`，骁龙 7+ Gen 3 / SM7675，Adreno 732，8 GiB RAM，11.2 英寸 3200×2136 144 Hz LCD）** 上通过 UEFI 原生运行 **macOS 27.3（`26C5035r`，profile `macos-27.3-uke`）** 的板级仓库。
+> [!IMPORTANT]
+> **不分发任何私有二进制资产**：本仓库仅包含开源板级配置、设备树、驱动/探针代码、构建脚本与补丁。Apple IPSW / KDK / trust cache / Data seed 以及高通签名固件（`gen71100`、modem、ADSP、WCN6750、蓝牙、传感器配置）必须由用户自行从设备或官方渠道本地提取，绝不提交至仓库。
 
 ---
 
-## 硬件实证状态（2026-12-26 · 原生 16 KiB 主推版 `exp16k-r81b`）
+## 1. 硬件实证状态（2026-12-26 · 原生 16 KiB 主推版 `exp16k-r81b`）
 
 | 模块 | 状态 | 真机实证摘要 |
 | --- | --- | --- |
@@ -18,86 +19,172 @@
 | **DPU 9.x 3 层硬件叠加、真硬件 VSync、原彩 & 自动亮度** | ✅ 真机实证 | 官方 `GopFramebuffer@379eaa8` + `#30` **3 层硬件叠加**（`VIG0/VIG1` UBWC 4.0 + `DMA0` 硬件光标、`kPlanSlots=256`、`Swap Queue` 零积压）+ **`INTID 115` 真硬件 VSync IRQ**（三连降级根治，`disp_rej rej=0`、`ubwc_diag errs=0`）+ 原生 `CoreBrightness` 双半屏 `DSPP0/1` PCC 4.0 原彩/夜览 + `STK3BCX` 自动亮度 + 800-nit 背光 + 7 档 VFP `30–144 Hz` & 四向自动旋转 |
 | **SM7675 Iris 3.0 VPU (`QcomIris@3944d59`)** | ✅ **444 MHz VPU** | 开机实证 `UKE Iris: PAS and HFI startup and shutdown passed (mvs0=444 MHz)`、`kern.vt_paravirt=2`、`VTIsHardwareDecodeSupported(avc1=True, hvc1=True, av01=False)`（严格按 SM7675 规格钳位 4K / `34,560 MB` 且默认关闭 AV1 避免无硬件误报、`UBWC_HBB=15`、10-bit 256 对齐） |
 | **存储（UFSHCI 4.0 MCQ）** | ✅ **3.22 GB/s 读** | 原生 8 队列无锁 UFSHCI 4.0 MCQ（`ShengUfs#21` 16K 页对齐修复，顺序读 **3.22 GB/s**、写 **2.85 GB/s**、4K 随机读 **80k IOPS**） |
-| **四扬声器音频与内建麦克风** | ✅ 真机实证 | 4×FS19xx 内建四扬声器（`LPAIF_VA` 4ch TDM）+ WCD939x SoundWire 内建麦（`48 kHz`，低延迟 ~30 ms） |
-| **Wi-Fi、AWDL (`awdl0`) 与蓝牙** | ✅ 真机实证 | WCN6750（`ath11k` AHB，WB-IS 一致性 DMA，`Ath12kWifi#18` 数据面）+ `awdl0`（`wifip2pd`/`sharingd` 在线）+ `QcaBluetooth`（3 Mbaud 蓝牙音频） |
+| **音频、Wi-Fi、AWDL 与蓝牙** | ✅ 真机实证 | 4×FS19xx 内建四扬声器（`LPAIF_VA` 4ch TDM）+ WCD939x SoundWire 内建麦（`48 kHz`，~30 ms 低延迟）+ WCN6750（`ath11k` AHB WB-IS 一致性 DMA，`awdl0` 在线）+ `QcaBluetooth`（3 Mbaud 蓝牙音频） |
 | **磁吸键盘套、触控板与电源管理** | ✅ 真机实证 | `nanosic,803` / `WN8030`（`devauth` TA 迁入 `__UNIXNU_RO,__firmware` 零掉线）+ 原生 `AppleMultitouchDriver` 120 Hz 触控板 + 真深度休眠 / 磁吸合盖唤醒 + 正常重启与拔线关机 |
-| **图形化授权与 SEP（`MinimalAppleACM` / `MinimalAppleSEP`）** | ✅ 真机实证 | Fail-Closed `AppleCredentialManager`（`acm=3`，300 s 单调 TTL）+ `MinimalAppleSEP`（`sep=3`，只读 `QTEE + UFS RPMB backend=3`）+ 上游 **`AppleKeyStoreState@2051df3`** + OpenDirectory PBKDF2 自动同步守护（`tools/sep/`） |
-| **Gunyah EL2 硬件虚拟化（`uke-vmm`）** | ✅ 真机实证 | SM7675 Gunyah EL2 控制面（`UkeGunyahService` ABI v2，`gunyah-cma-mb=2048`，多核 vCPU SMP、Doorbell 中断），在 16 KiB macOS 终端内秒启 4 KiB ARM64 Alpine Linux 6.12 |
+| **图形化授权、SEP 与 Gunyah EL2 虚拟化** | ✅ 真机实证 | Fail-Closed `MinimalAppleACM`（`acm=3`）+ `MinimalAppleSEP`（`sep=3`，只读 QTEE + UFS RPMB）+ `AppleKeyStoreState@2051df3` + `UkeGunyahService` ABI v2（`gunyah-probe=1`，16K macOS 内直启 4K ARM64 Linux SMP） |
 
 ---
 
-## 1. 刷机后必看配置与常见问题（重要！）
+## 2. 编译与刷写教程（基于 UniXNU 官方 Format-2 流程）
 
-### 一、解决修改登录密码失败（`passwd` / 系统设置改密报 `AKS Code: e00002c7`）
+以 [UniXNU 官方构建指南](https://unixnu.com/zh/building) 为准，主推构建 **原生 16 KiB (`exp16k`)** 镜像。
 
-新刷入的 macOS 27.3 `unixnu` 管理员账号默认被 `opendirectoryd` 判定为可启用 **SecureToken**，改密时会强行请求创建全机首个硬件 SecureToken/LocalPolicy AKS verifier，而当前 `AppleKeyStore` 不支持该调用并直接返回 `0xe00002c7 (kIOReturnUnsupported)`，导致系统设置改密和 `passwd` 均报 `ODErrorCredentialsOperationFailed`。
+### 2.1 环境与前提准备
 
-**解决方法（在平板 macOS 终端执行一次即可）：**
+1. **宿主机**：macOS（推荐 Apple Silicon，已装 Xcode CLT）或 Linux（配合 UniXNU 交叉工具链 `scripts/linux/setup-toolchain.py`；首次生成/扩容根镜像 `seed-data-grow` 需在 macOS 上使用 `hdiutil`）。
+2. **已解 BL 锁的小米平板 7 / POCO Pad X1 (`uke`)**，并**提前完整备份原厂分区**（至少保留原厂 `boot_a.img` 与 `vendor_boot_a.img` 用于救砖与回退 Android）。
+3. **本机私有输入**（写入 `.gitignore` 忽略的 `UniXNU/unixnu.local.toml` 和 `UniXNU-uke-macOS/local.toml`）：
+   - macOS 27.3 (`26C5035r`) IPSW / 解压后的 `kernelcache` 与系统 trust cache
+   - 本机 Data seed 与 `unique-chip-id`
+   - 按 `proprietary-files.txt` 从本机原厂分区提取的高通固件（`gen71100` GPU/GMU、`vpu30_2v.mbn`、ADSP、WCN6750、蓝牙、传感器配置）
+
+### 2.2 拉取仓库
+
+```sh
+mkdir -p ~/unixnu-work && cd ~/unixnu-work
+
+# 1. UniXNU 核心构建框架
+git clone https://github.com/UniXNU/UniXNU.git
+
+# 2. 本设备仓（uke 原生 16K macOS 27.3 主推仓）
+git clone https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
+
+# 3. UEFI 固件仓（Mu-Silicium uke + 16K 所需的 32 MiB 对齐 DarwinBoot）
+git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
+```
+
+### 2.3 配置本机路径与拉取 Feeds
+
+```sh
+cd ~/unixnu-work/UniXNU
+
+# 复制本机覆盖模板并填入你的 IPSW、trust cache、固件与 unique-chip-id 路径
+cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
+
+# 按 feeds.toml 拉取锁定的 SoC 与驱动源码
+./unixnu fetch -D ../UniXNU-uke-macOS
+```
+
+### 2.4 编译内核、打包 Payload 与 `vendor_boot`
+
+```sh
+cd ~/unixnu-work/UniXNU
+
+# 1. 编译 16 KiB XNU 内核与板级驱动归档
+./unixnu build kernel -D ../UniXNU-uke-macOS
+
+# 2. Prelink 内核、生成 ADT 并打包 80 MiB FAT payload
+./unixnu build payload -D ../UniXNU-uke-macOS \
+  --kernel-arg gpu-metal=2 \
+  --kernel-arg dpu-ubwc=2 \
+  --kernel-arg acm=3 \
+  --kernel-arg sep=3 \
+  --kernel-arg gunyah-probe=1 \
+  --kernel-arg gunyah-cma-mb=2048
+
+# 3. 封装为可刷写的 vendor_boot.img（体积须 <= 96 MiB）
+./unixnu vendor_boot -D ../UniXNU-uke-macOS \
+  --stock /path/to/stock/vendor_boot_a.img \
+  --ramdisk out/uke/macos-27.3-uke/uke-macos/payload/payload.img \
+  -o out/vendor_boot-uke-16k.img
+```
+
+> **NativeMetal A732 二期特化前端**：可从 [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal) 的 `feat/uke-a732-v2-perf`（`211c5f8`）分支编译，按 4 KiB CodeDirectory 签名后将其 CDHash 追加进本地 trust cache 并打入 `gpuaddon`，再执行 `build payload`。
+
+### 2.5 编译配套 UEFI `boot.img`（16K 32 MiB 对齐）
+
+```sh
+cd ~/unixnu-work/UniXNU
+
+# 编译 DEBUG 版 SILICIUM_UEFI.fd（注意保持 TARGET=DEBUG 且 PcdUkeUsbHandoff=1）
+./unixnu build firmware -D ../UniXNU-uke-macOS --uefi ../uefi-uke
+
+# 打包 boot.img（ramdisk 置空，payload 放在 vendor_boot）
+./unixnu bootimg -D ../UniXNU-uke-macOS \
+  --uefi ../uefi-uke \
+  --ramdisk none \
+  -o out/boot-uke-16k.img
+```
+
+### 2.6 刷入与回退 Android
+
+`boot.img`（UEFI）与 `vendor_boot`（payload）必须**成对刷写**；日常升级**切勿擦除 `userdata`**：
+
+```sh
+# 刷入 16K macOS（成对刷 boot_a + vendor_boot_a）
+fastboot flash boot_a out/boot-uke-16k.img
+fastboot flash vendor_boot_a out/vendor_boot-uke-16k.img
+fastboot set_active a
+fastboot reboot
+```
+
+**回退原厂 Android**（从你的原厂备份恢复 `boot_a` 与 `vendor_boot_a`）：
+```sh
+fastboot flash boot_a /path/to/stock/boot_a.img
+fastboot flash vendor_boot_a /path/to/stock/vendor_boot_a.img
+fastboot reboot
+```
+
+---
+
+## 3. 刷机后必看配置与常见问题
+
+### 3.1 解决修改登录密码失败（`passwd` / 系统设置改密报 `AKS Code: e00002c7`）
+
+在平板 macOS 终端执行一次即可恢复 **系统设置 → 更改登录密码** 与 `passwd`：
 ```sh
 sudo dscl . -append /Users/unixnu AuthenticationAuthority ";DisabledTags;SecureToken"
 ```
-执行后，**系统设置 → 更改登录密码** 以及终端 `passwd` 都会直接恢复正常，无需手动改写 `ShadowHashData`。
 
-### 二、启用 `MinimalAppleACM` + `MinimalAppleSEP` 密码自动同步（`acm=3 sep=3`）
-
-如果你在启动参数中启用了 `acm=3 sep=3`（图形化密码授权与 `keybag 3` 校验），建议安装配套的用户态 OpenDirectory 同步守护（`tools/sep/`），这样你在系统设置改密后会在 ~45 ms 内自动热更新 `MinimalAppleSEP` 中的 PBKDF2-SHA512 校验哈希（全程不落明文）：
+### 3.2 启用 `MinimalAppleACM` + `MinimalAppleSEP` 密码自动同步（`acm=3 sep=3`）
 
 ```sh
-# 在平板端编译并安装（需已安装 Xcode CLT / clang）：
-clang -O2 -Wall -framework IOKit -framework CoreFoundation \
-    tools/sep/uke-sep-tool.c -o /usr/local/bin/uke-sep-tool
+clang -O2 -Wall -Wextra -Ipackage/minimal-applesep \
+  -framework IOKit -framework CoreFoundation \
+  tools/sep/uke_sep_tool.c -o /usr/local/bin/uke-sep-tool
 sudo codesign -s - -f /usr/local/bin/uke-sep-tool
 
 sudo cp tools/sep/com.uke.sep-sync.plist /Library/LaunchDaemons/
 sudo chown root:wheel /Library/LaunchDaemons/com.uke.sep-sync.plist
 sudo chmod 644 /Library/LaunchDaemons/com.uke.sep-sync.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.uke.sep-sync.plist
-
-# 查看同步与 keybag 3 状态
 sudo /usr/local/bin/uke-sep-tool status
 ```
 
-### 三、在 macOS 终端内通过 Gunyah EL2 启动 ARM64 Linux（`uke-vmm`）
-
-启动参数加入 `gunyah-probe=1`（开机早期预留 64 MiB 连续物理池，可用 `gunyah-pool-mb=<N>` 调整或 `gunyah-pool-mb=0` 关闭），在平板端编译 `uke-vmm`：
+### 3.3 四向自动旋转（`uke-rotationsync`）与 Gunyah EL2 Linux（`uke-vmm`）
 
 ```sh
+# 自动旋转守护
+clang -O2 -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics \
+  tools/rotationsync/uke-rotationsync.m -o /usr/local/bin/uke-rotationsync
+sudo codesign -s - -f /usr/local/bin/uke-rotationsync
+
+# Gunyah EL2 4K ARM64 Linux 虚拟化
 clang -O2 -Wall -Wextra -pthread -framework IOKit -framework CoreFoundation \
-    tools/gunyah/uke-vmm.c -o /usr/local/bin/uke-vmm
+  -Ipackage tools/gunyah/uke-vmm.c -o /usr/local/bin/uke-vmm
 sudo codesign -s - -f /usr/local/bin/uke-vmm
-
-# 查看虚拟化能力与运行内置 EL1 自检
-/usr/local/bin/uke-vmm info
-/usr/local/bin/uke-vmm selftest
-
-# 启动双核 ARM64 Alpine Linux（退出可输入 poweroff -f 或按 Ctrl-A 再按 X）
-/usr/local/bin/uke-vmm linux /Users/Shared/linux/Image \
-    --initrd /Users/Shared/linux/initramfs.cpio.gz \
-    --mem-mb 64 --cpus 2
+/usr/local/bin/uke-vmm info && /usr/local/bin/uke-vmm selftest
 ```
 
-### 四、常用启动参数与实时遥测
+### 3.4 常用内核实时遥测（`sysctl`）
 
-- **推荐额外启动参数**：`gpu-metal=2 dpu-ubwc=2 acm=3 sep=3 gunyah-probe=1`
-- **实时遥测命令**：
-  ```sh
-  sysctl hw.pagesize hw.memsize hw.unixnu_dpu_ubwc_scanout \
-         kern.unixnu_dpu9_ubwc_diag kern.unixnu_gpu_dcvs kern.unixnu_cpu_sched \
-         vm.swapusage vm.swapin_iotier_boost vm.swapin_iotier_grants
-  ```
-
----
-
-## 2. 仓库结构与关联项目
-
-- `board.toml` / `feeds.toml` / `dts/uke.dts`：板级配置、组件钉版本、SM7675 设备树与动态内存回收映射。
-- `package/`：板级内核驱动与探针（`UkeDpu9Backend.cpp`、`UkeGunyah*`、`GpuPowerProbe.cpp`、`CpuFreqProbe.cpp`、`UkeAudioProbe.cpp`、`WifiAth11k.cpp`、`WifiAwdl.{cpp,h}`、`KeyboardCover.cpp`、`AppleARMBacklight.cpp`、`UkeSleep.cpp`、`minimal-appleacm/`、`minimal-applesep/` 等）。
-- `drivers/`：板级驱动树（`Adreno740`、`GopFramebuffer`、`ShengUfs`、`ArmCpu`、`Ath12kWifi`、`NativeNovatekTouch`、`QcaBluetooth`、`QcomDwc3`、`QcomIris` 等）。
-- `patches/exp-16k/`：16 KiB macOS 专用 XNU/驱动补丁集。
-- `tools/sep/` 与 `tools/gunyah/`：用户态配套工具（`uke-sep-tool`、`com.uke.sep-sync.plist`、`uke-vmm`、`uke_hv.h`、`virtio_blk.h`）。
+```sh
+sysctl hw.pagesize hw.memsize \
+       hw.unixnu_dpu_ubwc_scanout kern.unixnu_dpu9_ubwc_diag \
+       kern.unixnu_disp_rej kern.unixnu_dpu9_dma_diag \
+       kern.unixnu_gpu_dcvs kern.unixnu_cpu_sched kern.vt_paravirt \
+       vm.swapusage vm.swapin_iotier_boost
+```
 
 ---
 
-## 3. 合规声明
+## 4. 相关仓库
 
-本仓库严格遵守 [UniXNU](https://github.com/UniXNU/UniXNU) 开源合规准则，**绝不分发任何 Apple 或 Qualcomm 私有二进制资产**（IPSW、KDK、trust cache、Data seed、原厂固件或整机备份）。
+| 层级 | 仓库 | 分支 / 角色 |
+| --- | --- | --- |
+| **核心构建器** | [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU) / [`TongHuaQWQ/UniXNU-upstream`](https://github.com/TongHuaQWQ/UniXNU-upstream) | 核心构建框架、ARM64 支撑与上游 PR |
+| **设备仓（macOS 16K）** | [`TongHuaQWQ/UniXNU-uke-macOS`](https://github.com/TongHuaQWQ/UniXNU-uke-macOS)（本仓库） | `main` — **原生 16 KiB 主推版** `uke` macOS 27.3 设备仓 |
+| **设备仓（官方上游）** | [`Allenwdk/UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke) / [`TongHuaQWQ/UniXNU-uke`](https://github.com/TongHuaQWQ/UniXNU-uke) | 官方上游 `uke` 设备仓与 PR fork |
+| **Metal 图形前端** | [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal)（fork 自 [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal)） | `feat/uke-a732-v2-perf`（`211c5f8`）— Adreno 732 二期特化（Metal `10,516`） |
+| **引导器** | [`TongHuaQWQ/DarwinBoot`](https://github.com/TongHuaQWQ/DarwinBoot)（fork 自 [`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot)） | `r16-uke` — `.lzma` 加载器 + 16K 32 MiB 对齐 |
+| **共享 SoC 层** | [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) | SM7675 共享 SoC 平台层 |
