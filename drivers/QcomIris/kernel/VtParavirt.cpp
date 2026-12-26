@@ -19,6 +19,8 @@
 //
 // This file is the transport: the classes under Apple's names (the platform sandbox lets a process open only the user clients
 // it names), the buffers, the queue, and a record of every message for the boot log:
+// vt_paravirt_log, and whole messages in a contiguous capture region at vt_paravirt_capture_pa: the first of each type and
+// direction, CaptureEntries slots of CaptureBytes (the length, the direction -- 0 from the guest, 1 to it -- then the message).
 // Each message then goes to the host's side (VtHost.cpp: the decoder and encoder over the iris media), whose
 // messages to the guest are queued here. The service is
 // published at boot with vt-paravirt=1 (among the board's built-in boot arguments; =0 on the command line turns it off),
@@ -37,6 +39,7 @@
 #include <sys/sysctl.h>
 
 extern kmod_info_t g_kernel_kmod_info;
+static IOBufferMemoryDescriptor *capture;
 extern "C" {
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid);
 bool vt_host_available(void);
@@ -48,18 +51,60 @@ extern "C" int proc_selfpid(void);
 
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
-constexpr uint64_t MaxSendBytes = 8ull << 20;    // a message's limit (a compressed frame and its attachments)
+constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
 constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
+constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
+
+uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+uint64_t big64(const uint8_t *p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
 }
 
 extern "C" {
+// One message from the guest: who sent it, its header, its IOSurfaces and its first payload bytes (after the header).
+struct vt_paravirt_record {
+    uint32_t seq, pid, length, surface_count;
+    uint32_t type, flags;
+    uint64_t request;
+    uint8_t uuid[16];
+    uint32_t surfaces[MaxSurfaces];
+    uint32_t reserved;
+    uint8_t payload[64];
+};
+// For the boot log: 1 the class registered, 2 the service published; selector calls by selector; opens; refused messages.
 volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_paravirt_uuids;
 volatile uint32_t vt_paravirt_selectors[8];
+// registerNotificationPort: calls, the last type and result; the step buffers() last failed at (1 the queue, 2 its mapping,
+// 3 the send buffer, 4 its mapping, 5 too large); clients closed.
 volatile uint32_t vt_paravirt_notify_calls, vt_paravirt_notify_type, vt_paravirt_notify_result, vt_paravirt_buffer_fail;
 volatile uint32_t vt_paravirt_closes;
+struct vt_paravirt_record vt_paravirt_log[LogEntries];
+volatile uint64_t vt_paravirt_capture_pa;
 int vt_paravirt_attach(void);
+}
+
+// The first message of each type and direction, whole, into the capture region.
+static IOLock *captureLock;
+static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direction) {
+    if (!capture || !captureLock || length < HeaderBytes) return;
+    const uint32_t type = big32(bytes + 8);
+    IOLockLock(captureLock);
+    uint8_t *region = static_cast<uint8_t *>(capture->getBytesNoCopy());
+    for (unsigned i = 0; i < CaptureEntries; ++i) {
+        uint8_t *slot = region + i * CaptureBytes;
+        uint32_t used, dir;
+        memcpy(&used, slot, 4);
+        memcpy(&dir, slot + 4, 4);
+        if (used && dir == direction && big32(slot + 8 + 8) == type) break;   // that type is kept already
+        if (used) continue;
+        const uint32_t kept = length < CaptureBytes - 8 ? length : CaptureBytes - 8;
+        memcpy(slot + 4, &direction, 4);
+        memcpy(slot + 8, bytes, kept);
+        memcpy(slot, &length, 4);
+        break;
+    }
+    IOLockUnlock(captureLock);
 }
 
 class AppleVideoToolboxParavirtualizationDriver : public IOService {
@@ -172,30 +217,41 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     return kIOReturnSuccess;
 }
 
-// Selector 3 consumes a private snapshot of the shared send buffer.
+// Selector 3: a message of `length` bytes in the send buffer, with the IDs of the IOSurfaces that go with it. Recorded; the
+// host's side is not there yet, so nothing answers it.
 IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
                                                                uint64_t *status) {
-    if (!send || length < HeaderBytes || length > capacity || !host) {
-        __atomic_fetch_add(&vt_paravirt_refused, 1u, __ATOMIC_RELAXED);
+    if (!send || length < HeaderBytes || length > capacity) {
+        vt_paravirt_refused = vt_paravirt_refused + 1;
         return kIOReturnBadArgument;
     }
-    auto *bytes = static_cast<uint8_t *>(IOMallocData(length));
-    if (!bytes) return kIOReturnNoMemory;
-    memcpy(bytes, send->getBytesNoCopy(), length);
+    const uint8_t *bytes = static_cast<const uint8_t *>(send->getBytesNoCopy());
+    const uint32_t seq = vt_paravirt_messages;
+    vt_paravirt_record &r = vt_paravirt_log[seq % LogEntries];
+    r.seq = seq;
+    r.pid = uint32_t(proc_selfpid());
+    r.length = uint32_t(length);
+    r.type = big32(bytes + 8);
+    r.flags = big32(bytes + 12);
+    memcpy(r.uuid, bytes + 16, sizeof r.uuid);
+    r.request = big64(bytes + 32);
+    r.surface_count = 0;
+    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
+    memset(r.payload, 0, sizeof r.payload);
+    memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+    captureMessage(bytes, uint32_t(length), 0);
+    vt_paravirt_messages = seq + 1;
     uint32_t ids[MaxSurfaces];
-    unsigned supplied = 0;
-    for (; supplied < count && supplied < MaxSurfaces && surfaces[supplied]; ++supplied)
-        ids[supplied] = uint32_t(surfaces[supplied]);
-    __atomic_fetch_add(&vt_paravirt_messages, 1u, __ATOMIC_RELAXED);
-    const int error = vt_host_message(host, bytes, uint32_t(length), ids, supplied);
-    IOFreeData(bytes, length);
+    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
+    if (host) vt_host_message(host, bytes, uint32_t(length), ids, r.surface_count);
     *status = 0;
-    return error ? kIOReturnBadArgument : kIOReturnSuccess;
+    return kIOReturnSuccess;
 }
 
 // A message to the guest, into its queue (whose notification wakes the framework's dequeue loop).
 bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport, const uint8_t *bytes, uint32_t size) {
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
+    captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
     const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
     IOLockUnlock(self->sendLock);
@@ -264,6 +320,14 @@ VT_LATE_INIT(VtParavirt)
 static int publish(void) {
     if (vt_paravirt_stage != 1) return vt_paravirt_stage == 2 ? 0 : -1;
     if (!vt_host_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
+    capture = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
+                                                               IOOptionBits(kIOMemoryPhysicallyContiguous),
+                                                               CaptureEntries * CaptureBytes, 0x0000fffffffff000ULL);
+    captureLock = IOLockAlloc();
+    if (capture) {
+        bzero(capture->getBytesNoCopy(), CaptureEntries * CaptureBytes);
+        vt_paravirt_capture_pa = capture->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    }
     IOService *resources = IOService::getResourceService();
     AppleVideoToolboxParavirtualizationDriver *driver = OSTypeAlloc(AppleVideoToolboxParavirtualizationDriver);
     if (!driver || !resources || !driver->init() || !driver->attach(resources)) {
@@ -280,9 +344,17 @@ static int publish(void) {
     return 0;
 }
 
+static IOLock *publishLock;
+
 static int vt_paravirt_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     int value = int(vt_paravirt_stage);
-    return sysctl_handle_int(oidp, &value, 0, req);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 1) return EINVAL;
+    IOLockLock(publishLock);
+    const int published = publish();
+    IOLockUnlock(publishLock);
+    return published ? EIO : 0;
 }
 
 static struct sysctl_oid vt_paravirt_oid;
@@ -298,10 +370,11 @@ int vt_paravirt_attach(void) {
     if (OSMetaClass::postModLoad(module)) return -1;
 #endif   // a native kext's classes are registered as it loads
     vt_paravirt_stage = 1;
+    if (!(publishLock = IOLockAlloc())) return -1;
     vt_paravirt_oid.oid_parent = &sysctl__kern_children;
     vt_paravirt_oid.oid_number = OID_AUTO;
     // CTLFLAG_OID2: the structure carries oid_descr and oid_version (SYSCTL_OID sets it; arm64 panics without it).
-    vt_paravirt_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    vt_paravirt_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
     vt_paravirt_oid.oid_name = "vt_paravirt";
     vt_paravirt_oid.oid_handler = vt_paravirt_sysctl;
     vt_paravirt_oid.oid_fmt = "I";

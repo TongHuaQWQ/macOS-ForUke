@@ -102,104 +102,30 @@ inline bool paramS32(const uint8_t *m, uint32_t n, uint32_t key, int32_t &v) {
     return true;
 }
 
-// A single value from the guest's binary property list.
-inline bool plistTop(const uint8_t *p, uint32_t n, uint64_t &at, uint64_t &limit) {
-    if (n < 40 || memcmp(p, "bplist00", 8)) return false;
+// A binary property list whose top object is an ASCII string, into `out` (NUL-terminated).
+inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSize) {
+    if (n < 40 || memcmp(p, "bplist00", 8) || !outSize) return false;
     const uint8_t *trailer = p + n - 32;
-    const uint32_t offsetSize = trailer[6];
-    const uint64_t objects = be64(trailer + 8), top = be64(trailer + 16);
-    limit = be64(trailer + 24);
-    if (!offsetSize || offsetSize > 8 || top >= objects || limit < 8 || limit > n - 32 ||
-        objects > (n - 32 - limit) / offsetSize) return false;
-    at = 0;
-    for (uint32_t i = 0; i < offsetSize; ++i) at = at << 8 | p[limit + top * offsetSize + i];
-    return at >= 8 && at < limit;
-}
-
-inline bool plistStringValue(const uint8_t *p, uint64_t at, uint64_t limit, char *out, uint32_t outSize) {
-    if (!outSize || (p[at] & 0xf0) != 0x50) return false;
-    uint64_t length = p[at++] & 0x0f;
+    const uint32_t offsetSize = trailer[6], refSize = trailer[7];
+    const uint64_t objects = be64(trailer + 8), top = be64(trailer + 16), table = be64(trailer + 24);
+    (void)refSize;
+    if (!offsetSize || offsetSize > 8 || top >= objects || table + objects * offsetSize > n - 32) return false;
+    uint64_t offset = 0;
+    for (uint32_t i = 0; i < offsetSize; ++i) offset = offset << 8 | p[table + top * offsetSize + i];
+    if (offset >= n - 32) return false;
+    const uint8_t marker = p[offset];
+    if ((marker & 0xf0) != 0x50) return false;
+    uint64_t length = marker & 0x0f, at = offset + 1;
     if (length == 0x0f) {
-        if (at >= limit || (p[at] & 0xf0) != 0x10 || (p[at] & 0x0f) > 3) return false;
-        const uint32_t bytes = 1u << (p[at++] & 0x0f);
-        if (bytes > limit - at) return false;
+        if (at >= n || (p[at] & 0xf0) != 0x10) return false;
+        const uint32_t bytes = 1u << (p[at] & 0x0f);
         length = 0;
-        for (uint32_t i = 0; i < bytes; ++i) length = length << 8 | p[at++];
+        for (uint32_t i = 0; i < bytes; ++i) length = length << 8 | p[at + 1 + i];
+        at += 1 + bytes;
     }
-    if (length > limit - at || length >= outSize) return false;
+    if (at + length > n - 32 || length >= outSize) return false;
     memcpy(out, p + at, length);
     out[length] = 0;
-    return true;
-}
-
-inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSize) {
-    uint64_t at, limit;
-    return plistTop(p, n, at, limit) && plistStringValue(p, at, limit, out, outSize);
-}
-
-// Frame options are a small CF dictionary. Follow only checked, in-range object references.
-inline bool plistDictionaryTrue(const uint8_t *p, uint32_t n, const char *key) {
-    uint64_t at, limit;
-    if (!plistTop(p, n, at, limit) || (p[at] & 0xf0) != 0xd0) return false;
-    uint32_t count = p[at++] & 15;
-    if (count == 15) {
-        if (at >= limit || p[at++] != 0x10 || at >= limit) return false;
-        count = p[at++];
-    }
-    const auto *trailer = p + n - 32;
-    const unsigned offsetSize = trailer[6], refSize = trailer[7];
-    const uint64_t objects = be64(trailer + 8);
-    if (!refSize || refSize > 8 || count > (limit - at) / (2 * refSize)) return false;
-    auto object = [&](uint64_t ref) {
-        uint64_t index = 0, offset = 0;
-        for (unsigned j = 0; j < refSize; ++j) index = (index << 8) | p[ref + j];
-        if (index >= objects) return UINT64_C(0);
-        for (unsigned j = 0; j < offsetSize; ++j) offset = (offset << 8) | p[limit + index * offsetSize + j];
-        return offset >= 8 && offset < limit ? offset : 0;
-    };
-    for (unsigned i = 0; i < count; ++i) {
-        const uint64_t name = object(at + i * refSize);
-        char text[64];
-        if (!name || !plistStringValue(p, name, limit, text, sizeof text) || strcmp(text, key)) continue;
-        const uint64_t value = object(at + (count + i) * refSize);
-        return value && p[value] == 0x09;  // CFBooleanTrue
-    }
-    return false;
-}
-
-inline bool encoderForceKeyframe(const uint8_t *message, uint32_t size) {
-    Param options;
-    return param(message, size, cc(",fpr"), options) && options.type == cc("=pls") &&
-        plistDictionaryTrue(options.value, options.size, "EncoderForceKeyframe");
-}
-
-// Convert the positive integer and IEEE 754 values used for encoder properties without kernel floating point.
-inline bool plistUnsigned(const uint8_t *p, uint32_t n, unsigned fractionBits, uint32_t &out) {
-    uint64_t at, limit;
-    if (fractionBits > 16 || !plistTop(p, n, at, limit)) return false;
-    const uint8_t marker = p[at++];
-    const unsigned kind = marker >> 4, logSize = marker & 0xf;
-    if ((kind != 1 && kind != 2) || logSize > 3) return false;
-    const unsigned bytes = 1u << logSize;
-    if (bytes > limit - at) return false;
-    uint64_t value = 0;
-    for (unsigned i = 0; i < bytes; ++i) value = value << 8 | p[at++];
-    int shift = int(fractionBits);
-    if (kind == 2) {
-        if (bytes != 4 && bytes != 8) return false;
-        const unsigned mantissa = bytes == 4 ? 23 : 52, exponent = bytes == 4 ? 8 : 11;
-        if (value >> (8 * bytes - 1)) return false;
-        const unsigned exp = (value >> mantissa) & ((1u << exponent) - 1);
-        if (exp == (1u << exponent) - 1) return false;
-        if (!exp) {out = 0; return true;}
-        value = (value & ((UINT64_C(1) << mantissa) - 1)) | (UINT64_C(1) << mantissa);
-        shift += int(exp) - ((1 << (exponent - 1)) - 1) - int(mantissa);
-    }
-    if (shift >= 32 || (shift >= 0 && value > (UINT32_MAX >> shift))) return false;
-    if (shift < 0) value = shift > -64 ? value >> -shift : 0;
-    else value <<= shift;
-    if (value > UINT32_MAX) return false;
-    out = uint32_t(value);
     return true;
 }
 
@@ -368,50 +294,6 @@ inline bool imageDescription(const uint8_t *p, uint32_t n, ImageDescription &d) 
     d.height = be16(p + 34);
     d.extensions = p + 86;
     d.extensionsSize = size - 86;
-    return true;
-}
-
-struct DecoderConfiguration {
-    uint32_t size = 0;
-    uint8_t nalLength = 4, temporalLayers = 0;
-    bool tenBit = false;
-};
-
-inline bool decoderConfiguration(const ImageDescription &d, uint8_t *out, uint32_t capacity, DecoderConfiguration &configuration) {
-    Atom ext;
-    const bool hevc = d.codec == cc("hvc1") || d.codec == cc("hev1");
-    if (!find(d.extensions, d.extensionsSize, hevc ? cc("hvcC") : cc("avcC"), ext) ||
-        ext.size < (hevc ? 23u : 7u) || ext.body[0] != 1) return false;
-    DecoderConfiguration cfg;
-    cfg.nalLength = (ext.body[hevc ? 21 : 4] & 3) + 1;
-    cfg.tenBit = hevc && (ext.body[17] & 7);
-    cfg.temporalLayers = hevc ? (ext.body[21] >> 3) & 7 : 0;
-    const unsigned arrays = hevc ? ext.body[22] : 2;
-    unsigned count = hevc ? 0 : ext.body[5] & 31;
-    const uint8_t *p = ext.body + (hevc ? 23 : 6), *end = ext.body + ext.size;
-    const uint8_t start[] = {0, 0, 0, 1};
-    for (unsigned a = 0; a < arrays; ++a) {
-        if (hevc) {
-            if (end - p < 3) return false;
-            count = be16(p + 1);
-            p += 3;
-        } else if (a) {
-            if (p == end) return false;
-            count = *p++;
-        }
-        for (unsigned i = 0; i < count; ++i) {
-            if (end - p < 2) return false;
-            const uint32_t length = be16(p);
-            p += 2;
-            const uint32_t room = capacity - cfg.size;
-            if (!length || length > uint32_t(end - p) || room < sizeof start || length > room - sizeof start) return false;
-            memcpy(out + cfg.size, start, sizeof start);
-            memcpy(out + cfg.size + sizeof start, p, length);
-            cfg.size += sizeof start + length;
-            p += length;
-        }
-    }
-    configuration = cfg;
     return true;
 }
 

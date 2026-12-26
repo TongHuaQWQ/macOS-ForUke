@@ -2117,10 +2117,14 @@ int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
 void sheng_dpu_vblank_arm(bool enable) {
     if (!gVblankAttached || !gVblankMdpVa) return;
     if (enable) {
+        // Never clear kIntf1VsyncBit when already armed: per-frame flipLayers/kickOnceMultiLayer
+        // calls re-arm on every submit and clearing a pending VSync bit drops genuine HW VBlank IRQs.
+        if (__atomic_load_n(&gVblankArmed, __ATOMIC_ACQUIRE)) return;
         vbWr32(kMdpTop0IntrClear, kIntf1VsyncBit);
         vbWr32(kMdpTop0IntrEn, kIntf1VsyncBit);
         __atomic_store_n(&gVblankArmed, 1u, __ATOMIC_RELEASE);
     } else {
+        if (!__atomic_load_n(&gVblankArmed, __ATOMIC_ACQUIRE)) return;
         vbWr32(kMdpTop0IntrEn, 0u);
         vbWr32(kMdpTop0IntrClear, kIntf1VsyncBit);
         __atomic_store_n(&gVblankArmed, 0u, __ATOMIC_RELEASE);

@@ -110,7 +110,7 @@ static u32 iris_dec_bitstream_buffer_size(struct iris_inst *inst)
     if (num_mbs > NUM_MBS_4K) {
         div_factor = 4;
         base_res_mbs = caps->max_mbpf;
-    } else if (inst->codec == V4L2_PIX_FMT_VP9) {
+    } else if (inst->codec == V4L2_PIX_FMT_VP9 || inst->codec == V4L2_PIX_FMT_AV1) {
         div_factor = 1;
     }
     frame_size = base_res_mbs * (16 * 16) * 3 / 2 / div_factor;
@@ -165,7 +165,7 @@ struct view {
 };
 static void view(struct view *v, const struct qcom_iris_buffer_query *q)
 {
-    static const u32 codecs[] = {V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9};
+    static const u32 codecs[] = {V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9, V4L2_PIX_FMT_AV1};
     __builtin_memset(v, 0, sizeof *v);
     v->caps.max_mbpf = q->max_mbpf;
     v->caps.max_frame_width = 8192;   /* platform_inst_cap_sm8550 */
@@ -199,6 +199,7 @@ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
     v->inst.fw_caps[BITRATE_MODE].value = q->bitrate_mode;
     v->inst.fw_caps[FRAME_RC_ENABLE].value = q->frame_rc;
     v->inst.fw_caps[ROTATION].value = q->rotation;
+    v->inst.fw_caps[DRAP].value = q->drap;
     v->inst.hfi_rc_type = q->rc_type;
     v->inst.hfi_layer_type = q->layer_type;
     v->inst.hfi_layer_count = q->layer_count;
@@ -210,9 +211,7 @@ uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *q, enum qcom
     if (!q || type < QcomIrisBufInput || type >= QcomIrisBufTypeMax) return 0;
     view(&v, q);
     if (type == QcomIrisBufInput || type == QcomIrisBufOutput) return (uint32_t)iris_get_buffer_size(&v.inst, (enum iris_buffer_type)type);
-    /* The SM7675 firmware uses the Iris33 encoder line-buffer layout. The
-     * pinned Iris33 calculator delegates decoder sizing to the common path. */
-    uint32_t size = iris_vpu33_buf_size(&v.inst, (enum iris_buffer_type)type);
+    uint32_t size = iris_vpu_buf_size(&v.inst, (enum iris_buffer_type)type);
     /* The HEVC decoder's persist buffer of the firmware the device ships (vpu30_4v) also holds 768 bytes of three-dimension
      * user data for each of its 32 pictures, which the pinned formula leaves out: with the smaller buffer that firmware answers
      * the start command with HFI_ERROR_INSUFFICIENT_RESOURCES (run118). Every other decoder size of the pinned formulas is at

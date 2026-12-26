@@ -17,8 +17,6 @@ struct QcomIrisBuffer {
 };
 /* True once the platform is set up (the SMMU domain, the queues, the interrupt and the threads). */
 bool QcomIrisDeviceReady(void);
-bool QcomIrisDeviceEncoderReady(void);
-bool QcomIrisDeviceQuiesce(void);
 IOLock *QcomIrisDeviceLock(void);
 struct qcom_iris_core *QcomIrisDeviceCore(void);
 /* Wired memory, zeroed, mapped for the VPU and the kernel. */

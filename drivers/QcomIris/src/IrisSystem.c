@@ -4,7 +4,7 @@
 /* qcom_ubwc_cfg_data ubwc_4_0_hbb16 (SM8550) through the ubwc.h helpers */
 #define UBWC_MAX_CHANNELS 8u        /* macrotile mode: UBWC 3.1 and later */
 #define UBWC_MAL_LENGTH 32u         /* 64-byte minimum access only for UBWC 1.0 */
-#define UBWC_HBB 16u
+#define UBWC_HBB 15u /* SM7675 uke FDT highest_bank_bit = 15 */
 #define UBWC_SWIZZLE_L1 0u
 #define UBWC_SWIZZLE_L2 1u
 #define UBWC_SWIZZLE_L3 1u

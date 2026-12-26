@@ -9,13 +9,7 @@ _Static_assert(sizeof(struct qcom_iris_hfi_buffer) == 64, "iris_hfi_buffer");
 static void copy_in(volatile uint8_t *to, const uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
 static void copy_out(uint8_t *to, const volatile uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
 static void zero(volatile uint8_t *p, size_t n) {for (size_t i = 0; i < n; ++i) p[i] = 0;}
-static void barrier(void)
-{
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
-#endif
-}
+static void barrier(void) {__atomic_thread_fence(__ATOMIC_SEQ_CST); __asm__ volatile("dsb sy" ::: "memory");}
 
 static volatile struct qcom_iris_queue_table *table(const struct qcom_iris_queues *q)
 {
@@ -70,7 +64,7 @@ int qcom_iris_queue_write(const struct qcom_iris_queues *q, const void *packet, 
     const uint32_t write_idx = h->write_idx * 4, read_idx = h->read_idx * 4;
     if (!packet || !size || (size & 3) || write_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE || read_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE) return -1;
     const uint32_t empty = write_idx < read_idx ? read_idx - write_idx : QCOM_IRIS_IFACEQ_QUEUE_SIZE - (write_idx - read_idx);
-    if (empty < size) return -1;
+    if (empty <= size) return -1;
     h->tx_req = 0;
     uint32_t new_write = write_idx + size;
     if (new_write < QCOM_IRIS_IFACEQ_QUEUE_SIZE) {

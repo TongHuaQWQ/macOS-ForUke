@@ -63,7 +63,7 @@ struct qcom_iris_frame {
     uint64_t timestamp;
     uint32_t hfi_flags;              /* HFI_BUF_FW_FLAG_* */
     uint32_t picture_type;           /* HFI_GEN2_PICTURE_* (0 when the firmware sent none) */
-    bool error, last, keyframe;
+    bool error, last, keyframe, noshow;
 };
 /* What a settings change says about the stream (iris_hfi_gen2_read_input_subcr_params). */
 struct qcom_iris_stream_info {
@@ -103,7 +103,7 @@ struct qcom_iris_cap_value {
 };
 struct qcom_iris_subscription {
     uint32_t bitstream_resolution, crop_offsets[2], bit_depth, coded_frames, fw_min_count, pic_order_cnt, color_info, profile, level,
-        tier;
+        tier, film_grain, super_block;
 };
 enum {QcomIrisInternalMax = 64};
 struct qcom_iris_internal {
@@ -127,9 +127,12 @@ struct qcom_iris_session {
     uint32_t src_width, src_height, dst_width, dst_height;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
-    uint32_t frame_rate, frame_rate_q16, operating_rate;
+    uint32_t frame_rate, operating_rate;
     uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
     bool color_described;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    bool color_range_set;
+#endif
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
     uint32_t hfi_rc_type, hfi_layer_type, hfi_layer_count;
     struct qcom_iris_subscription src_subcr, dst_subcr;
@@ -138,8 +141,6 @@ struct qcom_iris_session {
     struct qcom_iris_internal internal[QcomIrisInternalMax];
     struct {uint32_t picture_type; bool data_corrupt, overflow, no_output;} frame_info;
     bool responded;                  /* a waited-for response arrived */
-    uint32_t waiting_command, waiting_port;
-    bool response_error;
     uint32_t last_error;
     uint8_t packet[4096];            /* the session's command buffer (inst_hfi_gen2->packet) */
 };
@@ -151,7 +152,6 @@ void qcom_iris_session_init(struct qcom_iris_session *, const struct qcom_iris_s
 int qcom_iris_session_open(struct qcom_iris_session *);
 /* iris_hfi_gen2_session_close, waiting for the firmware's answer; then every internal buffer is released. */
 int qcom_iris_session_close(struct qcom_iris_session *);
-void qcom_iris_session_release_internal(struct qcom_iris_session *);
 
 /* Decoder: the coded size from the stream's format description (iris_vdec_s_fmt on the OUTPUT queue). */
 int qcom_iris_decoder_set_format(struct qcom_iris_session *, uint32_t coded_width, uint32_t coded_height);
@@ -166,6 +166,10 @@ int qcom_iris_decoder_resume(struct qcom_iris_session *);
 /* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+/* Encoder: signal explicit full-range (true, '420f') or limited-range (false, '420v') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
+int qcom_iris_encoder_set_color_range(struct qcom_iris_session *, bool full_range);
+#endif
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
 int qcom_iris_encoder_drain(struct qcom_iris_session *);
@@ -174,7 +178,6 @@ int qcom_iris_encoder_resume(struct qcom_iris_session *);
 int qcom_iris_session_set_cap(struct qcom_iris_session *, enum qcom_iris_cap, int64_t value);
 /* REQUEST_SYNC_FRAME: the next frame a key frame. */
 int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *);
-int qcom_iris_encoder_set_rate(struct qcom_iris_session *, uint32_t rate_q16);
 
 /* iris_hfi_gen2_session_queue_buffer for the client's buffers. */
 int qcom_iris_session_queue_input(struct qcom_iris_session *, uint32_t index, uint64_t device_addr, uint32_t buffer_size,

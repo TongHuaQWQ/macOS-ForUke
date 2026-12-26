@@ -183,6 +183,7 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetStage: {
         uint32_t mode = 2;
         if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
+        s->caps[id].value = mode;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, mode);
     }
     case SetPipe: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapPipe));
@@ -202,7 +203,8 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32_ENUM, v);
     }
     case SetBitrateGen2: {
-        uint32_t max_bitrate = cap_value(s, QcomIrisCapEntropyMode) == QcomIrisEntropyCabac ? CABAC_MAX_BITRATE : CAVLC_MAX_BITRATE;
+        uint32_t max_bitrate = (!h264(s) || cap_value(s, QcomIrisCapEntropyMode) == QcomIrisEntropyCabac)
+                               ? CABAC_MAX_BITRATE : CAVLC_MAX_BITRATE;
         uint32_t bitrate = cap_value(s, id);
         if (bitrate > max_bitrate) bitrate = max_bitrate;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, bitrate);
@@ -299,7 +301,7 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
     }
     case SetLayerType: {
-        if (s->hfi_rc_type == HFI_RATE_CONTROL_CQ || s->hfi_rc_type == HFI_RATE_CONTROL_OFF) return -EINVAL_;
+        if (s->hfi_rc_type == HFI_RC_CQ || s->hfi_rc_type == HFI_RC_OFF) return -EINVAL_;
         uint32_t type;
         if (h264(s)) {
             if (!cap_value(s, QcomIrisCapLayerEnable) || !cap_value(s, QcomIrisCapLayerCountH264)) return -EINVAL_;
@@ -347,6 +349,9 @@ static void apply_caps(struct qcom_iris_session *s)
     for (unsigned id = 1; id < QcomIrisCapMax; ++id) {
         /* The output order is the firmware's own unless the client asked: nothing is sent for a session that did not. */
         if (id == QcomIrisCapOutputOrder && !client_set(s, QcomIrisCapOutputOrder)) continue;
+        /* AV1-only input-port capabilities must not be sent on non-AV1 codecs (avoids clobbering HEVC HFI_PROP_TIER). */
+        if ((id == QcomIrisCapTierAv1 || id == QcomIrisCapDrap || id == QcomIrisCapEnhLayerCount) &&
+            s->codec != QcomIrisCodecAv1) continue;
         if (s->caps[id].valid && s->caps[id].setter) (void)apply_setter(s, (enum qcom_iris_cap)id);
     }
 }
@@ -402,6 +407,7 @@ static struct qcom_iris_buffer_query query(const struct qcom_iris_session *s)
     q.bitrate_mode = cap_value(s, QcomIrisCapBitrateMode);
     q.frame_rc = cap_value(s, QcomIrisCapFrameRcEnable);
     q.rotation = cap_value(s, QcomIrisCapRotation);
+    q.drap = cap_value(s, QcomIrisCapDrap);
     return q;
 }
 
@@ -536,6 +542,17 @@ static void destroy_unqueued(struct qcom_iris_session *s, const uint32_t *types,
 
 /* sm8550_dec_ip_int_buf_tbl: the partial data buffer belongs to AV1 alone, and the firmware says so of any other codec's. */
 static const uint32_t dec_input_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine};
+static const uint32_t dec_input_internal_av1[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufLine, QcomIrisBufPartial};
+static void dec_input_internals(const struct qcom_iris_session *s, const uint32_t **list, unsigned *n)
+{
+    if (s->codec == QcomIrisCodecAv1) {
+        *list = dec_input_internal_av1;
+        *n = sizeof(dec_input_internal_av1) / sizeof(dec_input_internal_av1[0]);
+    } else {
+        *list = dec_input_internal;
+        *n = sizeof(dec_input_internal) / sizeof(dec_input_internal[0]);
+    }
+}
 static const uint32_t dec_output_internal[] = {QcomIrisBufDpb};
 static const uint32_t enc_input_internal[] = {QcomIrisBufVpss};
 static const uint32_t enc_output_internal[] = {QcomIrisBufBin, QcomIrisBufComv, QcomIrisBufNonComv, QcomIrisBufLine, QcomIrisBufScratch2};
@@ -558,7 +575,7 @@ static int persist(struct qcom_iris_session *s, uint32_t type)
 }
 
 /* ---- config params (iris_hfi_gen2_session_set_config_params) ---- */
-static uint32_t codec_align(const struct qcom_iris_session *s) {return s->codec == QcomIrisCodecHevc ? 32 : 16;}
+static uint32_t codec_align(const struct qcom_iris_session *s) {return s->codec == QcomIrisCodecH264 ? 16 : 32;}
 static uint32_t color_info(const struct qcom_iris_session *s)
 {
     uint32_t primaries = HFI_PRIMARIES_RESERVED, transfer = HFI_TRANSFER_RESERVED, matrix = HFI_MATRIX_COEFF_RESERVED;
@@ -568,6 +585,12 @@ static uint32_t color_info(const struct qcom_iris_session *s)
         primaries = s->color_primaries; transfer = s->transfer; matrix = s->matrix;
         full = s->full_range;
     }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->color_range_set) {
+        signal = 1;
+        full = s->full_range ? 1u : 0u;
+    }
+#endif
     return (matrix & 0xff) | ((transfer << 8) & 0xff00) | ((primaries << 16) & 0xff0000) | ((described << 24) & 0x1000000) |
            ((full << 25) & 0x2000000) | ((UNSPECIFIED_COLOR_FORMAT << 26) & 0x1c000000) | ((signal << 29) & 0x20000000);
 }
@@ -602,8 +625,9 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
     }
     case HFI_PROP_CODED_FRAMES: s->src_subcr.coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
         return property_u32(s, type, port, HFI_PAYLOAD_U32, HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
-    case HFI_PROP_LUMA_CHROMA_BIT_DEPTH: s->src_subcr.bit_depth = BIT_DEPTH_8;
-        return property_u32(s, type, port, HFI_PAYLOAD_U32, BIT_DEPTH_8);
+    case HFI_PROP_LUMA_CHROMA_BIT_DEPTH:
+        s->src_subcr.bit_depth = cap_value(s, QcomIrisCapBitDepth);
+        return property_u32(s, type, port, HFI_PAYLOAD_U32, s->src_subcr.bit_depth);
     case HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT: s->src_subcr.fw_min_count = s->output_min_count;
         return property_u32(s, type, port, HFI_PAYLOAD_U32, s->output_min_count);
     case HFI_PROP_PIC_ORDER_CNT_TYPE: s->src_subcr.pic_order_cnt = 0;
@@ -616,14 +640,24 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
         switch (s->codec) {
         case QcomIrisCodecHevc: id = profile ? QcomIrisCapProfileHevc : QcomIrisCapLevelHevc; break;
         case QcomIrisCodecVp9: id = profile ? QcomIrisCapProfileVp9 : QcomIrisCapLevelVp9; break;
+        case QcomIrisCodecAv1: id = profile ? QcomIrisCapProfileAv1 : QcomIrisCapLevelAv1; break;
         default: id = profile ? QcomIrisCapProfileH264 : QcomIrisCapLevelH264; break;
         }
         if (profile) s->src_subcr.profile = cap_value(s, id); else s->src_subcr.level = cap_value(s, id);
         /* iris_hfi_gen2_set_profile / _set_level: the port of the OUTPUT (input) queue */
         return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, cap_value(s, id));
     }
-    case HFI_PROP_TIER: s->src_subcr.tier = cap_value(s, QcomIrisCapTier);
+    case HFI_PROP_TIER: {
+        const enum qcom_iris_cap tcap = (s->codec == QcomIrisCodecAv1) ? QcomIrisCapTierAv1 : QcomIrisCapTier;
+        s->src_subcr.tier = cap_value(s, tcap);
         return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.tier);
+    }
+    case HFI_PROP_AV1_FILM_GRAIN_PRESENT:
+        s->src_subcr.film_grain = cap_value(s, QcomIrisCapFilmGrain);
+        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.film_grain);
+    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED:
+        s->src_subcr.super_block = cap_value(s, QcomIrisCapSuperBlock);
+        return property_u32(s, type, port_of(s, true), HFI_PAYLOAD_U32_ENUM, s->src_subcr.super_block);
     case HFI_PROP_OPB_ENABLE: return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */
     case HFI_PROP_COLOR_FORMAT:   /* iris_hfi_gen2_set_colorformat: NV12, or P010 for a 10-bit stream (linear, as NV12) */
         return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM,
@@ -635,8 +669,11 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
         uint32_t payload[2] = {stride << 16 | scanline, stride << 16 | scanline / 2};
         return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);
     }
-    case HFI_PROP_UBWC_STRIDE_SCANLINE: return 0;   /* AV1 only */
-    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate_q16 ? s->frame_rate_q16 : s->frame_rate << 16);
+    case HFI_PROP_UBWC_STRIDE_SCANLINE:
+        /* iris_hfi_gen2_set_ubwc_stride_scanline: only sent for compressed UBWC output formats (QC08C/QC10C, 4x u32
+         * HFI_PAYLOAD_U32_ARRAY including metadata planes). QcomIris outputs linear NV12/P010 only, so omit it. */
+        return 0;
+    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate << 16);
     default: return 0;
     }
 }
@@ -648,12 +685,16 @@ static const uint32_t dec_in_hevc[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_C
     HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL, HFI_PROP_TIER, HFI_PROP_SIGNAL_COLOR_INFO};
 static const uint32_t dec_in_vp9[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
     HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL};
+static const uint32_t dec_in_av1[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
+    HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_PROP_PROFILE, HFI_PROP_LEVEL, HFI_PROP_TIER,
+    HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_PROP_SIGNAL_COLOR_INFO};
 static const uint32_t dec_out[] = {HFI_PROP_OPB_ENABLE, HFI_PROP_COLOR_FORMAT, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PROP_UBWC_STRIDE_SCANLINE};
 static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LINEAR_STRIDE_SCANLINE,
     HFI_PROP_SIGNAL_COLOR_INFO};
 static const uint32_t enc_out[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_FRAME_RATE};
 static const uint32_t dec_sub_in[] = {HFI_PROP_NO_OUTPUT};
 static const uint32_t dec_sub_out_avc[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_CABAC_SESSION};
+static const uint32_t dec_sub_out_av1[] = {HFI_PROP_PICTURE_TYPE, HFI_PROP_WORST_COMPRESSION_RATIO, HFI_PROP_WORST_COMPLEXITY_FACTOR};
 static const uint32_t dec_sub_out_other[] = {HFI_PROP_PICTURE_TYPE};
 
 static void input_params(const struct qcom_iris_session *s, const uint32_t **list, unsigned *n)
@@ -662,6 +703,7 @@ static void input_params(const struct qcom_iris_session *s, const uint32_t **lis
     switch (s->codec) {
     case QcomIrisCodecHevc: *list = dec_in_hevc; *n = COUNT(dec_in_hevc); break;
     case QcomIrisCodecVp9: *list = dec_in_vp9; *n = COUNT(dec_in_vp9); break;
+    case QcomIrisCodecAv1: *list = dec_in_av1; *n = COUNT(dec_in_av1); break;
     default: *list = dec_in_default; *n = COUNT(dec_in_default); break;
     }
 }
@@ -714,6 +756,8 @@ static int subscribe_change_param(struct qcom_iris_session *s, bool input)
         case HFI_PROP_PROFILE: v[0] = p->profile; break;
         case HFI_PROP_LEVEL: v[0] = p->level; break;
         case HFI_PROP_TIER: v[0] = p->tier; break;
+        case HFI_PROP_AV1_FILM_GRAIN_PRESENT: v[0] = p->film_grain; break;
+        case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: v[0] = p->super_block; break;
         default: continue;
         }
         r = property(s, list[i], raw, size == 8 ? HFI_PAYLOAD_64_PACKED : HFI_PAYLOAD_U32, v, size);
@@ -730,6 +774,7 @@ static int subscribe_property(struct qcom_iris_session *s, bool input)
     unsigned n;
     if (input) {list = dec_sub_in; n = COUNT(dec_sub_in);}
     else if (s->codec == QcomIrisCodecH264) {list = dec_sub_out_avc; n = COUNT(dec_sub_out_avc);}
+    else if (s->codec == QcomIrisCodecAv1) {list = dec_sub_out_av1; n = COUNT(dec_sub_out_av1);}
     else {list = dec_sub_out_other; n = COUNT(dec_sub_out_other);}
     uint32_t payload[8] = {HFI_MODE_PROPERTY};
     for (unsigned i = 0; i < n; ++i) payload[i + 1] = list[i];
@@ -737,34 +782,13 @@ static int subscribe_property(struct qcom_iris_session *s, bool input)
                    HFI_PAYLOAD_U32_ARRAY, payload, (n + 1) * 4);
 }
 /* iris_hfi_gen2_session_start */
-static int wait_command_data(struct qcom_iris_session *s, uint32_t type, uint32_t port, uint32_t flags,
-                             uint32_t payload_type, const void *payload, uint32_t size)
-{
-    s->responded = false;
-    s->response_error = false;
-    s->waiting_command = type;
-    s->waiting_port = port;
-    int r = command(s, type, flags, port, payload_type, payload, size);
-    if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
-    s->waiting_command = 0;
-    return r ? r : s->response_error ? -EINVAL_ : 0;
-}
-
-static int wait_command(struct qcom_iris_session *s, uint32_t type, uint32_t port, uint32_t flags)
-{
-    return wait_command_data(s, type, port, flags, HFI_PAYLOAD_NONE, NULL, 0);
-}
-
 static int session_start(struct qcom_iris_session *s, bool input)
 {
     int r = subscribe_change_param(s, input);
     if (!r) r = subscribe_property(s, input);
-    if (r) return r;
-    if (s->encoder)
-        return wait_command(s, HFI_CMD_START, port_of(s, input),
-                            HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED);
-    return command(s, HFI_CMD_START, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
-                   port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
+    if (!r) r = command(s, HFI_CMD_START, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, port_of(s, input), HFI_PAYLOAD_NONE,
+                        NULL, 0);
+    return r;
 }
 static int resume(struct qcom_iris_session *s, bool input, uint32_t what)
 {
@@ -791,6 +815,7 @@ static void streamoff(struct qcom_iris_session *s, bool input)
 int qcom_iris_session_open(struct qcom_iris_session *s)
 {
     if (s->state != QcomIrisDeinit) return -EINVAL_;
+    if (s->encoder && s->codec != QcomIrisCodecH264 && s->codec != QcomIrisCodecHevc) return -EINVAL_;
     s->ipsc_properties_set = s->opsc_properties_set = false;
     int r = send_packet(s, 0, HFI_CMD_OPEN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, HFI_PORT_NONE, HFI_PAYLOAD_U32,
                         &s->session_id, 4);
@@ -799,11 +824,12 @@ int qcom_iris_session_open(struct qcom_iris_session *s)
     switch (s->codec) {
     case QcomIrisCodecHevc: codec = s->encoder ? HFI_CODEC_ENCODE_HEVC : HFI_CODEC_DECODE_HEVC; break;
     case QcomIrisCodecVp9: codec = HFI_CODEC_DECODE_VP9; break;
+    case QcomIrisCodecAv1: codec = HFI_CODEC_DECODE_AV1; break;
     default: codec = s->encoder ? HFI_CODEC_ENCODE_AVC : HFI_CODEC_DECODE_AVC; break;
     }
-    s->state = QcomIrisInit;
     r = property_u32(s, HFI_PROP_CODEC, HFI_PORT_NONE, HFI_PAYLOAD_U32_ENUM, codec);
     if (!r && !s->encoder) r = property_u32(s, HFI_PROP_DEC_DEFAULT_HEADER, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, 0);
+    if (!r) s->state = QcomIrisInit;
     return r;
 }
 
@@ -811,18 +837,14 @@ int qcom_iris_session_close(struct qcom_iris_session *s)
 {
     int r = 0;
     if (s->state != QcomIrisDeinit) {
-        r = wait_command(s, HFI_CMD_CLOSE, HFI_PORT_NONE,
-                         HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE);
+        s->responded = false;
+        r = command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
+                    HFI_PORT_NONE, HFI_PAYLOAD_NONE, NULL, 0);
+        if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
     }
-    if (!r) qcom_iris_session_release_internal(s);
-    s->state = r ? QcomIrisError : QcomIrisDeinit;
+    for (unsigned k = 0; k < QcomIrisInternalMax; ++k) if (s->internal[k].type) destroy_internal(s, &s->internal[k]);
+    s->state = QcomIrisDeinit;
     return r;
-}
-
-void qcom_iris_session_release_internal(struct qcom_iris_session *s)
-{
-    for (unsigned k = 0; k < QcomIrisInternalMax; ++k)
-        if (s->internal[k].type) destroy_internal(s, &s->internal[k]);
 }
 
 int qcom_iris_decoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32_t h)
@@ -846,7 +868,11 @@ int qcom_iris_decoder_start_input(struct qcom_iris_session *s)
     if (s->encoder || s->state != QcomIrisInit) return -EINVAL_;
     int r = set_properties(s, true);
     if (!r) r = persist(s, QcomIrisBufPersist);
-    if (!r) r = create_and_queue(s, dec_input_internal, COUNT(dec_input_internal));
+    if (!r) {
+        const uint32_t *in_int; unsigned in_int_n;
+        dec_input_internals(s, &in_int, &in_int_n);
+        r = create_and_queue(s, in_int, in_int_n);
+    }
     if (!r) r = session_start(s, true);
     if (r) return r;
     uint32_t set = 0;
@@ -869,20 +895,26 @@ int qcom_iris_decoder_start_output(struct qcom_iris_session *s, uint32_t output_
     if (output_height) s->dst_height = output_height;
     int r = config_params(s, false);
     if (r) return r;
-    destroy_unqueued(s, dec_output_internal, COUNT(dec_output_internal));
-    r = create_internal(s, QcomIrisBufDpb);
-    if (r) return r;
     const bool first_ipsc = s->sub_state & QcomIrisSubFirstIpsc;
     const bool drain_active = (s->sub_state & QcomIrisSubDrain) && (s->sub_state & QcomIrisSubDrainLast);
     const bool drc_active = (s->sub_state & QcomIrisSubDrc) && (s->sub_state & QcomIrisSubDrcLast);
+    destroy_unqueued(s, dec_output_internal, COUNT(dec_output_internal));
+    if (drc_active) {
+        r = release_internal(s, QcomIrisBufDpb);
+        if (r) return r;
+    }
+    r = create_internal(s, QcomIrisBufDpb);
+    if (r) return r;
     uint32_t clear = 0;
     if (drc_active) clear = QcomIrisSubDrc | QcomIrisSubDrcLast;
     else if (drain_active) clear = QcomIrisSubDrain | QcomIrisSubDrainLast;
     if (first_ipsc || drc_active) {
         /* iris_alloc_and_queue_input_int_bufs at the stream's size, then stage and pipe */
-        for (unsigned t = 0; t < COUNT(dec_input_internal); ++t) {r = release_internal(s, dec_input_internal[t]); if (r) return r;}
-        for (unsigned t = 0; t < COUNT(dec_input_internal); ++t) {r = create_internal(s, dec_input_internal[t]); if (r) return r;}
-        for (unsigned t = 0; t < COUNT(dec_input_internal); ++t) {r = queue_internal(s, dec_input_internal[t]); if (r) return r;}
+        const uint32_t *in_int; unsigned in_int_n;
+        dec_input_internals(s, &in_int, &in_int_n);
+        for (unsigned t = 0; t < in_int_n; ++t) {r = release_internal(s, in_int[t]); if (r) return r;}
+        for (unsigned t = 0; t < in_int_n; ++t) {r = create_internal(s, in_int[t]); if (r) return r;}
+        for (unsigned t = 0; t < in_int_n; ++t) {r = queue_internal(s, in_int[t]); if (r) return r;}
         (void)apply_setter(s, QcomIrisCapStage);
         (void)apply_setter(s, QcomIrisCapPipe);
     }
@@ -943,6 +975,15 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
     if (frame_rate) s->frame_rate = frame_rate;
     return 0;
 }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+int qcom_iris_encoder_set_color_range(struct qcom_iris_session *s, bool full_range)
+{
+    if (!s->encoder || input_streaming(s)) return -EINVAL_;
+    s->color_range_set = true;
+    s->full_range = full_range ? 1u : 0u;
+    return 0;
+}
+#endif
 
 /* iris_venc_streamon_input */
 int qcom_iris_encoder_start_input(struct qcom_iris_session *s)
@@ -980,48 +1021,16 @@ int qcom_iris_encoder_drain(struct qcom_iris_session *s)
     if (!r) change_sub_state(s, 0, QcomIrisSubDrain);
     return r;
 }
-int qcom_iris_encoder_resume(struct qcom_iris_session *s)
-{
-    const uint32_t drained = QcomIrisSubDrain | QcomIrisSubDrainLast;
-    if (!s->encoder || s->state != QcomIrisStreaming || (s->sub_state & drained) != drained) return -EINVAL_;
-
-    /* The Cliffs encoder resumes the drained session from its raw port. The firmware
-     * acknowledged this command on Uke and rejected the following bitstream resume. */
-    const uint32_t reason = HFI_CMD_DRAIN;
-    const int r = wait_command_data(s, HFI_CMD_RESUME, HFI_PORT_RAW,
-                                    HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
-                                    HFI_PAYLOAD_U32, &reason, sizeof reason);
-    if (!r) change_sub_state(s, drained | QcomIrisSubInputPause | QcomIrisSubOutputPause, 0);
-    return r;
-}
+int qcom_iris_encoder_resume(struct qcom_iris_session *s) {return s->encoder ? start_cmd(s) : -EINVAL_;}
 
 /* iris_op_s_ctrl: the value kept as the client's; a dynamic one is sent at once while the session streams. */
 int qcom_iris_session_set_cap(struct qcom_iris_session *s, enum qcom_iris_cap id, int64_t value)
 {
     if ((unsigned)id >= QcomIrisCapMax || !s->caps[id].valid || value < s->caps[id].min || value > s->caps[id].max) return -EINVAL_;
-    const struct qcom_iris_cap_value previous = s->caps[id];
     s->caps[id].value = value;
     s->caps[id].flags |= QcomIrisCapClientSet;
-    if ((input_streaming(s) || output_streaming(s)) && (s->caps[id].flags & QcomIrisCapDynamic) && s->caps[id].setter) {
-        const int r = apply_setter(s, id);
-        if (r) s->caps[id] = previous;
-        return r;
-    }
-    return 0;
-}
-
-int qcom_iris_encoder_set_rate(struct qcom_iris_session *s, uint32_t rate_q16)
-{
-    if (!s->encoder || rate_q16 < (1u << 16) || rate_q16 > (60u << 16)) return -EINVAL_;
-    const uint32_t current = s->frame_rate_q16 ? s->frame_rate_q16 : s->frame_rate << 16;
-    if (rate_q16 == current) return 0;
-    const uint32_t previous = s->frame_rate_q16;
-    s->frame_rate_q16 = rate_q16;
-    if (output_streaming(s)) {
-        const int error = config_param(s, HFI_PROP_FRAME_RATE, false);
-        if (error) s->frame_rate_q16 = previous;
-        return error;
-    }
+    if ((input_streaming(s) || output_streaming(s)) && (s->caps[id].flags & QcomIrisCapDynamic) && s->caps[id].setter)
+        return apply_setter(s, id);
     return 0;
 }
 int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *s)
@@ -1046,8 +1055,10 @@ int qcom_iris_session_queue_output(struct qcom_iris_session *s, uint32_t index, 
 int qcom_iris_session_stop(struct qcom_iris_session *s, bool input)
 {
     if (input ? !input_streaming(s) : !output_streaming(s)) return -EINVAL_;
-    const int r = wait_command(s, HFI_CMD_STOP, port_of(s, input),
-                               HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE);
+    s->responded = false;
+    int r = command(s, HFI_CMD_STOP, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
+                    port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);
+    if (!r && !s->ops->wait(s->ops->context, s, HW_RESPONSE_TIMEOUT_MS)) r = -ETIMEDOUT_;
     if (r) {
         /* iris_kill_session */
         command(s, HFI_CMD_CLOSE, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
@@ -1077,8 +1088,9 @@ static void frame_flags(const struct qcom_iris_session *s, uint32_t hfi_flags, s
 {
     const uint32_t keyframe = HFI_GEN2_PICTURE_IDR | HFI_GEN2_PICTURE_I | HFI_GEN2_PICTURE_CRA | HFI_GEN2_PICTURE_BLA;
     f->picture_type = s->frame_info.picture_type;
-    f->error = (s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) || s->frame_info.data_corrupt || s->frame_info.overflow;
-    f->keyframe = !(s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) && (s->frame_info.picture_type & keyframe);
+    f->noshow = (s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) != 0;
+    f->error = s->frame_info.data_corrupt || s->frame_info.overflow;
+    f->keyframe = !f->noshow && (s->frame_info.picture_type & keyframe);
     f->last = (hfi_flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)) != 0;
 }
 
@@ -1092,9 +1104,15 @@ static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hf
     const struct qcom_iris_hfi_buffer *b = &copy;
     const uint32_t type = driver_buffer_type(s, b->type);
     if (!type) return;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if ((p->port == HFI_PORT_NONE && b->type != HFI_BUFFER_PERSIST && b->type != HFI_BUFFER_ARP) ||
+        (p->port != HFI_PORT_BITSTREAM && p->port != HFI_PORT_RAW && b->type != HFI_BUFFER_PERSIST && b->type != HFI_BUFFER_ARP))
+        return;
+#else
     if ((p->port == HFI_PORT_NONE && b->type != HFI_BUFFER_PERSIST) ||
         (p->port != HFI_PORT_BITSTREAM && p->port != HFI_PORT_RAW && b->type != HFI_BUFFER_PERSIST))
         return;
+#endif
     struct qcom_iris_frame f = {0};
     f.index = b->index;
     f.device_addr = b->base_address;
@@ -1118,7 +1136,7 @@ static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hf
                 change_sub_state(s, 0, QcomIrisSubDrcLast | QcomIrisSubOutputPause);
         }
         frame_flags(s, b->flags, &f);
-        if (!f.data_size && s->state == QcomIrisStreaming && !f.last) f.error = true;
+        if (!f.data_size && !f.noshow && s->state == QcomIrisStreaming && !(b->flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST))) f.error = true;
         if (s->ops->output_done) s->ops->output_done(s->ops->context, s, &f);
         return;
     }
@@ -1134,6 +1152,7 @@ static void settings_change(struct qcom_iris_session *s)
 {
     const struct qcom_iris_subscription *p = &s->src_subcr;
     const uint32_t width = (p->bitstream_resolution & HFI_BITMASK_BITSTREAM_WIDTH) >> 16, height = p->bitstream_resolution & HFI_BITMASK_BITSTREAM_HEIGHT;
+    s->caps[QcomIrisCapBitDepth].value = p->bit_depth == BIT_DEPTH_8 ? BIT_DEPTH_8 : BIT_DEPTH_10;
     s->src_width = width;
     s->src_height = height;
     s->dst_width = ALIGN_UP(width, 128u);
@@ -1143,13 +1162,18 @@ static void settings_change(struct qcom_iris_session *s)
     s->crop_height = height - (p->crop_offsets[1] & 0xffff) - s->crop_top;
     s->crop_width = width - ((p->crop_offsets[1] >> 16) & 0xffff) - s->crop_left;
     switch (s->codec) {
-    case QcomIrisCodecHevc: s->caps[QcomIrisCapProfileHevc].value = p->profile; s->caps[QcomIrisCapLevelHevc].value = p->level; break;
+    case QcomIrisCodecHevc: s->caps[QcomIrisCapProfileHevc].value = p->profile; s->caps[QcomIrisCapLevelHevc].value = p->level; s->caps[QcomIrisCapTier].value = p->tier; break;
     case QcomIrisCodecVp9: s->caps[QcomIrisCapProfileVp9].value = p->profile; s->caps[QcomIrisCapLevelVp9].value = p->level; break;
+    case QcomIrisCodecAv1:
+        s->caps[QcomIrisCapProfileAv1].value = p->profile;
+        s->caps[QcomIrisCapLevelAv1].value = p->level;
+        s->caps[QcomIrisCapTierAv1].value = p->tier;
+        s->caps[QcomIrisCapFilmGrain].value = p->film_grain;
+        s->caps[QcomIrisCapSuperBlock].value = p->super_block;
+        break;
     default: s->caps[QcomIrisCapProfileH264].value = p->profile; s->caps[QcomIrisCapLevelH264].value = p->level; break;
     }
     s->caps[QcomIrisCapPoc].value = p->pic_order_cnt;
-    s->caps[QcomIrisCapTier].value = p->tier;
-    s->caps[QcomIrisCapBitDepth].value = p->bit_depth == BIT_DEPTH_8 ? BIT_DEPTH_8 : BIT_DEPTH_10;
     const bool supported = (p->bit_depth == BIT_DEPTH_8 || p->bit_depth == BIT_DEPTH_10) && (p->coded_frames & HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
     s->fw_min_count = p->fw_min_count;
     const struct qcom_iris_buffer_query q = query(s);
@@ -1176,8 +1200,15 @@ static void init_src_change_param(struct qcom_iris_session *s)
     p->fw_min_count = s->output_min_count;
     p->color_info = color_info(s) & ~(0x1000000u | 0x20000000u);
     switch (s->codec) {
-    case QcomIrisCodecHevc: p->profile = cap_value(s, QcomIrisCapProfileHevc); p->level = cap_value(s, QcomIrisCapLevelHevc); break;
+    case QcomIrisCodecHevc: p->profile = cap_value(s, QcomIrisCapProfileHevc); p->level = cap_value(s, QcomIrisCapLevelHevc); p->tier = cap_value(s, QcomIrisCapTier); break;
     case QcomIrisCodecVp9: p->profile = cap_value(s, QcomIrisCapProfileVp9); p->level = cap_value(s, QcomIrisCapLevelVp9); break;
+    case QcomIrisCodecAv1:
+        p->profile = cap_value(s, QcomIrisCapProfileAv1);
+        p->level = cap_value(s, QcomIrisCapLevelAv1);
+        p->tier = cap_value(s, QcomIrisCapTierAv1);
+        p->film_grain = cap_value(s, QcomIrisCapFilmGrain);
+        p->super_block = cap_value(s, QcomIrisCapSuperBlock);
+        break;
     default: p->profile = cap_value(s, QcomIrisCapProfileH264); p->level = cap_value(s, QcomIrisCapLevelH264); break;
     }
     p->pic_order_cnt = cap_value(s, QcomIrisCapPoc);
@@ -1202,6 +1233,8 @@ static void handle_property(struct qcom_iris_session *s, const struct qcom_iris_
     case HFI_PROP_PROFILE: c->profile = v; break;
     case HFI_PROP_LEVEL: c->level = v; break;
     case HFI_PROP_TIER: c->tier = v; break;
+    case HFI_PROP_AV1_FILM_GRAIN_PRESENT: c->film_grain = v; break;
+    case HFI_PROP_AV1_SUPER_BLOCK_ENABLED: c->super_block = v; break;
     case HFI_PROP_PICTURE_TYPE: s->frame_info.picture_type = v; break;
     case HFI_PROP_NO_OUTPUT: s->frame_info.no_output = true; break;
     default: break;
@@ -1210,22 +1243,23 @@ static void handle_property(struct qcom_iris_session *s, const struct qcom_iris_
 
 static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
 {
-    if (p->type == s->waiting_command && p->port == s->waiting_port) {
-        s->response_error = !(p->flags & HFI_FW_FLAGS_SUCCESS);
-        s->responded = true;
-        if (s->ops->signal) s->ops->signal(s->ops->context, s);
-    }
     switch (p->type) {
-    case HFI_CMD_START:
-        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) fail(s, HFI_CMD_START);
-        break;
     case HFI_CMD_CLOSE:
         if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) s->state = QcomIrisError;
+        s->responded = true;
+        if (s->ops->signal) s->ops->signal(s->ops->context, s);
         break;
     case HFI_CMD_STOP:
         /* iris_hfi_gen2_handle_session_stop: the raw port pauses the CAPTURE side, the bitstream port the OUTPUT side */
+#ifdef QCOM_IRIS_ENABLE_ENCODER
         if (p->port == port_of(s, false)) change_sub_state(s, 0, QcomIrisSubOutputPause);
         else if (p->port == port_of(s, true)) change_sub_state(s, 0, QcomIrisSubInputPause);
+#else
+        if (p->port == HFI_PORT_RAW) change_sub_state(s, 0, QcomIrisSubOutputPause);
+        else if (p->port == HFI_PORT_BITSTREAM) change_sub_state(s, 0, QcomIrisSubInputPause);
+#endif
+        s->responded = true;
+        if (s->ops->signal) s->ops->signal(s->ops->context, s);
         break;
     case HFI_CMD_BUFFER: handle_buffer(s, p); break;
     case HFI_CMD_SETTINGS_CHANGE:

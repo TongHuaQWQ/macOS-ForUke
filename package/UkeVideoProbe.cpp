@@ -45,12 +45,15 @@ namespace {
 constexpr uint64_t kVpu = QCOM_IRIS_BASE, kCmdDb = 0x81c60000, kCarveout = 0x9899c000;
 constexpr uint64_t kCarveoutSize = 0x800000, kCmdDbSize = 0x20000;
 constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI;
-/* OEM Cliffs 192 MHz OPP uses the 576 MHz root and fixed divide-by-three. */
-constexpr uint32_t kMvs0Hz = 576000000u;
+/* OEM Cliffs VDD_NOMINAL (256) OPP supports 1332 MHz root / 3 = 444 MHz (+131% vs 192 MHz floor).
+ * Overridable via uke-video-mhz=<192|211|240|338|366|371|444|533>; 533 MHz raises rail to VDD_HIGH (384). */
+constexpr uint32_t kDefaultMvs0Hz = 1332000000u;
 constexpr struct {uint32_t physical, iova, word;} kDeviceRegions[] = {
     {0x17421000, 0xffade000, 21}, {0x00508000, 0xffadf000, 19}, {0x0aae0000, 0xffae0000, 11},
 };
 constexpr uint32_t kLevelNominal = 256;           // RPMH_REGULATOR_LEVEL_NOM
+constexpr uint32_t kLevelHigh = 384;              // RPMH_REGULATOR_LEVEL_TURBO
+constexpr uint32_t kMm1BandwidthUnits = 0x200u;   // MMNOC video bandwidth vote for 4K60 / AV1 / encode
 constexpr uint16_t kSids[2] = {0x1940, 0x1947};
 constexpr unsigned kPollBudget = 1000;
 
@@ -153,6 +156,7 @@ struct Video {
     QcomIrisBuffer uc, firmwareMmap;
     IOBufferMemoryDescriptor *firmwareMetadata;
     bool voted, ready, encoder, initSignalled, firmwareOwned, faulted;
+    uint32_t targetMvs0Hz;
     IOSimpleLock *irqLock;
     unsigned irqDepth;
     volatile uint32_t irqPending;
@@ -214,12 +218,14 @@ bool vote()
         }
         const char *const names[] = {"mxc.lvl", "mmcx.lvl", "MM1", "CN0"};
         Sm7675RpmhVote votes[4] = {};
+        const uint32_t railLevel = v.targetMvs0Hz > 1332000000u ? kLevelHigh : kLevelNominal;
         for (unsigned i = 0; ok && i < 4; ++i) {
             QcomRpmhResource resource = {};
             ok = qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource) == 0;
             if (!ok) break;
             votes[i].address = resource.address;
-            if (i < 2) ok = qcom_rpmh_level_index(&resource, kLevelNominal, &votes[i].value) == 0;
+            if (i < 2) ok = qcom_rpmh_level_index(&resource, railLevel, &votes[i].value) == 0;
+            else if (i == 2) votes[i].value = 1u << 30 | 1u << 29 | kMm1BandwidthUnits;
             else votes[i].value = 1u << 30 | 1u << 29 | 1u;
             if (ok) native_video_stats[14] = native_video_stats[14] | (1u << i);
         }
@@ -248,7 +254,7 @@ int powerOnController(void *)
 {
     if (v.faulted) return -EIO;
     if (!vote()) return -EIO;
-    if (!sm7675_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) ||
+    if (!sm7675_video_cc_configure(&v.ccIo, &v.cc, v.targetMvs0Hz ? v.targetMvs0Hz : kDefaultMvs0Hz) ||
         v.cc.mvs0_div != 3 ||
         !sm7675_video_cc_controller_on(&v.ccIo, &v.cc)) return clockFault();
     return 0;
@@ -264,41 +270,41 @@ int setHwmode(void *)
     return sm7675_video_cc_hardware_mode(&v.ccIo, &v.cc, true) ? 0 : clockFault();
 }
 
-int powerOffHardware(void *)
+void powerOffHardware(void *)
 {
-    return sm7675_video_cc_hardware_off(&v.ccIo, &v.cc) ? 0 : clockFault();
+    if (!sm7675_video_cc_hardware_off(&v.ccIo, &v.cc)) (void)clockFault();
 }
 
-int powerOffController(void *)
+void powerOffController(void *)
 {
-    if (v.faulted) return -EIO;
-    if (!v.cc.controller_on) return 0;
+    if (v.faulted) return;
+    if (!v.cc.controller_on) return;
     /* Same OEM order as 0012-sm7675-checked-power-and-oneshot-irq. */
     constexpr uint32_t lpi = 0xb0054, lpiStatus = 0xb0058, nocClock = 0xe0020, nocReset = 0xe0018, spare = 0xe0028;
     wr(v.vpu, lpi, 0);
     for (unsigned i = 0; rd(v.vpu, lpiStatus); ++i) {
-        if (i == 10) return clockFault();
+        if (i == 10) {(void)clockFault(); return;}
         IODelay(200);
     }
     wr(v.vpu, 0xc0014, 3);
     wr(v.vpu, 0xc0018, 1);
     wr(v.vpu, 0xc0018, 0);
     wr(v.vpu, 0xc0014, 0);
-    if (!sm7675_video_cc_reset_controller(&v.ccIo)) return clockFault();
+    if (!sm7675_video_cc_reset_controller(&v.ccIo)) {(void)clockFault(); return;}
     wr(v.vpu, nocClock, rd(v.vpu, nocClock) | 1);
     wr(v.vpu, nocReset, rd(v.vpu, nocReset) | 1);
     for (unsigned i = 0; rd(v.vpu, spare) & 1; ++i) {
-        if (i == 50) return clockFault();
+        if (i == 50) {(void)clockFault(); return;}
         IOSleep(1);
     }
     wr(v.vpu, spare, rd(v.vpu, spare) | 2);
-    if (!sm7675_video_cc_xo_reset(&v.ccIo, true)) return clockFault();
+    if (!sm7675_video_cc_xo_reset(&v.ccIo, true)) {(void)clockFault(); return;}
     wr(v.vpu, nocReset, rd(v.vpu, nocReset) & ~1u);
     IODelay(100);
-    if (!sm7675_video_cc_xo_reset(&v.ccIo, false)) return clockFault();
+    if (!sm7675_video_cc_xo_reset(&v.ccIo, false)) {(void)clockFault(); return;}
     wr(v.vpu, spare, rd(v.vpu, spare) & ~2u);
     wr(v.vpu, nocClock, rd(v.vpu, nocClock) & ~1u);
-    return sm7675_video_cc_controller_off(&v.ccIo, &v.cc) ? 0 : clockFault();
+    if (!sm7675_video_cc_controller_off(&v.ccIo, &v.cc)) (void)clockFault();
 }
 
 int prepareBoot(void *)
@@ -401,12 +407,12 @@ int loadFirmware(void *)
     native_video_stats[10] = rc;
     return rc;
 }
-int unloadFirmware(void *)
+void unloadFirmware(void *)
 {
-    if (!v.firmwareOwned) return 0;
+    if (!v.firmwareOwned) return;
     if (!scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0))) {
         fault();
-        return -EIO;
+        return;
     }
     v.firmwareOwned = false;
     if (v.firmwareMetadata) {
@@ -414,7 +420,6 @@ int unloadFirmware(void *)
         v.firmwareMetadata->release();
         v.firmwareMetadata = nullptr;
     }
-    return 0;
 }
 int setRemoteState(void *, bool resume) {return scmOk(scm(kSvcBoot, kBootSetRemoteState, 2, resume ? 1 : 0, 0, 0, 0)) ? 0 : -EIO;}
 
@@ -568,14 +573,6 @@ int mapPrepared(IOMemoryDescriptor *memory, uint64_t first, uint64_t end, uint32
 }  // namespace
 
 bool QcomIrisDeviceReady(void) {return __atomic_load_n(&v.ready, __ATOMIC_ACQUIRE);}
-bool QcomIrisDeviceEncoderReady(void) {return QcomIrisDeviceReady() && v.encoder;}
-bool QcomIrisDeviceQuiesce(void)
-{
-    fault();
-    /* PAS completion is the lifetime boundary for any outstanding DMA. */
-    v.core.state = QcomIrisCoreError;
-    return unloadFirmware(nullptr) == 0;
-}
 IOLock *QcomIrisDeviceLock(void) {return v.lock;}
 struct qcom_iris_core *QcomIrisDeviceCore(void) {return v.lock ? &v.core : nullptr;}
 
@@ -770,17 +767,18 @@ bool start()
     thread_deallocate(thread);
     IOLockLock(v.lock);
     const int boot = qcom_iris_core_init(&v.core);
-    const int stopped = qcom_iris_core_deinit(&v.core);
+    qcom_iris_core_deinit(&v.core);
     note();
     IOLockUnlock(v.lock);
-    if (boot || stopped) {
-        fail(native_video_stats[10] ? StFirmware : StHfi, boot ? boot : stopped);
-        IOLog("UKE Iris: initial HFI boot %d shutdown %d PAS %d SCM %d/%d CC %#x\n",
-              boot, stopped, native_video_stats[10], native_video_stats[12], native_video_stats[13], native_video_stats[11]);
+    if (boot || v.faulted) {
+        fail(native_video_stats[10] ? StFirmware : StHfi, boot ? boot : -EIO);
+        IOLog("UKE Iris: initial HFI boot %d fault %d PAS %d SCM %d/%d CC %#x\n",
+              boot, int(v.faulted), native_video_stats[10], native_video_stats[12], native_video_stats[13], native_video_stats[11]);
         return false;
     }
     native_video_stats[0] = StReady;
-    IOLog("UKE Iris: PAS and HFI startup and shutdown passed\n");
+    IOLog("UKE Iris: PAS and HFI startup and shutdown passed (mvs0=%u MHz)\n",
+          (v.targetMvs0Hz ? v.targetMvs0Hz : kDefaultMvs0Hz) / 3000000u);
     return true;
 }
 }  // namespace
@@ -791,6 +789,12 @@ extern "C" void uke_video_probe(void)
     uint32_t mode = 2;
     PE_parse_boot_argn("uke-video", &mode, sizeof mode);
     if (mode < 1 || mode > 3) return;
+    v.targetMvs0Hz = kDefaultMvs0Hz;
+    uint32_t reqMhz = 0;
+    if (PE_parse_boot_argn("uke-video-mhz", &reqMhz, sizeof reqMhz) && reqMhz) {
+        const uint32_t rootHz = reqMhz * 3000000u;
+        if (sm7675_video_cc_mvs0_rate_supported(rootHz)) v.targetMvs0Hz = rootHz;
+    }
     if (!start()) {
         IOLog("UKE Iris: stage %d error %d\n", native_video_stats[0], native_video_stats[1]);
         return;

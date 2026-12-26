@@ -744,7 +744,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_dpu::UbwcInfo ubwc;
     };
     struct MultiLayerState {
-        static constexpr unsigned kPlanSlots=32;
+        static constexpr unsigned kPlanSlots=256;
         static constexpr unsigned kMaxSlots=native_dpu::kMaxDirectSlots;
         unsigned maxLayers;
         uint32_t slotMask;
@@ -980,7 +980,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool mlIsQueuedSwap(const OriginalLegacySwapRequest *r) const {
         if(!r)return false;
         const OriginalLegacySwapRequest *node=pendingSwapRequest();
-        for(unsigned hops=0;node && hops<64u;++hops) {
+        for(unsigned hops=0;node && hops<256u;++hops) {
             if(node==r)return true;
             node=queuedAfter(node);
         }
@@ -1202,16 +1202,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void hwVblankTick() {
         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
-        const uint64_t now=hwTs?hwTs:mach_absolute_time();
+        const uint64_t nowAbs=mach_absolute_time();
+        const uint64_t nowCont=mach_continuous_time();
+        const uint64_t now=(hwTs && hwTs<=nowAbs)?hwTs:nowAbs;
+        const uint64_t hwCont=nowCont-(nowAbs-now);
         if(gopVsyncPll)vsyncPllAnchor=now;
-        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
-            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+            native_legacy_vsync_notify(this,now,hwCont,vsyncInterval);
             native_legacy_vsync_observed(1,vsyncHz);
             vsyncNext=now+vsyncInterval;
             // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
-            vsyncTimer->wakeAtTime(now+wd);
+            vsyncTimer->wakeAtTime(nowAbs+wd);
             if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
         } else if(vsyncArmed && !vsyncWanted()) {
             vsyncArmed=false;
@@ -2474,7 +2477,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 vsyncNext+=step;
             }
         }
-        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        if(gopHwVblank && &sheng_dpu_vblank_arm) {
+            sheng_dpu_vblank_arm(true);
+            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+            vsyncArmed=true;vsyncTimer->wakeAtTime(now+wd);
+        } else {
+            vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        }
         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
     }
     void startVsync() {
@@ -2827,7 +2836,12 @@ public:
         if(!ml || !request)return false;
         if(latchRequest){stat(5);return true;}
         ValidatedPlan plan={};
-        if(!mlCopyValidatedPlan(request,&plan)){removeValidated(request);return true;}
+        if(!mlCopyValidatedPlan(request,&plan)){
+            removeValidated(request);
+            transferred=true;
+            finishTransfer(request,true,mach_absolute_time());
+            return true;
+        }
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // On macOS, WindowServer's cursor thread prepends Layer-1 cursor swaps at the TAILQ head
         // (e.g. [C_new, C_old]). Popping HEAD preserves IOMFB queue invariants, and retiring
@@ -2925,14 +2939,19 @@ public:
                 hasBackendLayout=false;
                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
             }
+            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
+            bool armedVblankForCounter=false;
             if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
+                    sheng_dpu_vblank_arm(true);
+                    armedVblankForCounter=true;
+                }
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
             native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(empty,0u,plan.background)) {
                 {
                     const IOInterruptState st=mlLock();
@@ -2950,6 +2969,11 @@ public:
                 shadowValid=false;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return true;
+            }
+            ml->pendingHasCounter=false;
+            ml->pendingStartCounter=0u;
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+                sheng_dpu_vblank_arm(false);
             }
             transferred=true;finishTransfer(request,true,mach_absolute_time());
             mlSyncValidatedState();
@@ -3054,13 +3078,18 @@ public:
             // Every DPU commit (including single-plane cursor/overlay or background-only updates)
             // must wait for hardware CTL_FLUSH latch before retiring so the next swap cannot
             // overwrite SSPP/LM/CTL shadow registers or pendingFlushMask mid-frame.
+            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
+            bool armedVblankForCounter=false;
             if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
+                    sheng_dpu_vblank_arm(true);
+                    armedVblankForCounter=true;
+                }
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {
                 // Backend present() published armed keys; release preparing reservations now.
                 mlReleaseReservations();
@@ -3094,6 +3123,11 @@ public:
                 shadowValid=false;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return true;
+            }
+            ml->pendingHasCounter=false;
+            ml->pendingStartCounter=0u;
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+                sheng_dpu_vblank_arm(false);
             }
         }
         mlReleaseReservations();

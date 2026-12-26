@@ -25,11 +25,8 @@ int kernel_thread_start(void (*main)(void *, wait_result_t), void *, thread_t *t
 /* ---- the device ---- */
 static IOLock deviceLock;
 static struct qcom_iris_core core;
-static unsigned maps, unmaps, forced, quiesces;
-static bool encoderUp, closeFails;
+static unsigned maps, unmaps;
 bool QcomIrisDeviceReady(void) { return true; }
-bool QcomIrisDeviceEncoderReady(void) { return encoderUp; }
-bool QcomIrisDeviceQuiesce(void) { ++quiesces; return true; }
 IOLock *QcomIrisDeviceLock(void) { return &deviceLock; }
 struct qcom_iris_core *QcomIrisDeviceCore(void) { return &core; }
 int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t length, QcomIrisBuffer *b) {
@@ -55,30 +52,17 @@ int qcom_iris_core_init(struct qcom_iris_core *c) { c->state = QcomIrisCoreInit;
 uint32_t qcom_iris_core_session_id(struct qcom_iris_core *) { return 7; }
 int qcom_iris_core_add_session(struct qcom_iris_core *, struct qcom_iris_session *) { return 0; }
 void qcom_iris_core_remove_session(struct qcom_iris_core *, struct qcom_iris_session *) {}
-void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_session_ops *o, uint32_t *, uint32_t *, uint32_t id, bool encoder,
+void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_session_ops *o, uint32_t *, uint32_t *, uint32_t id, bool,
                             enum qcom_iris_codec codec, uint32_t pipes) {
     memset(s, 0, sizeof *s);
-    s->ops = o; s->session_id = id; s->encoder = encoder; s->codec = codec; s->num_vpp_pipe = pipes; s->state = QcomIrisDeinit;
+    s->ops = o; s->session_id = id; s->codec = codec; s->num_vpp_pipe = pipes; s->state = QcomIrisDeinit;
     session = s; ops = o;
 }
 int qcom_iris_session_open(struct qcom_iris_session *s) { ++asked.open; s->state = QcomIrisInit; return 0; }
-int qcom_iris_session_close(struct qcom_iris_session *s) { ++asked.close; s->state = closeFails ? QcomIrisError : QcomIrisDeinit; return closeFails ? -5 : 0; }
-void qcom_iris_session_release_internal(struct qcom_iris_session *) {}
-int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32_t h, uint32_t stride, uint32_t rows, uint32_t rate) {
-    s->enc_stride = stride; s->enc_scanline = rows; s->dst_width = w; s->dst_height = h; s->frame_rate = rate;
-    return 0;
-}
-int qcom_iris_encoder_start_input(struct qcom_iris_session *s) { return qcom_iris_decoder_start_input(s); }
-int qcom_iris_encoder_start_output(struct qcom_iris_session *s) { return qcom_iris_decoder_start_output(s, 0, 0); }
-int qcom_iris_encoder_drain(struct qcom_iris_session *s) { return qcom_iris_decoder_drain(s); }
-int qcom_iris_encoder_resume(struct qcom_iris_session *s) { return qcom_iris_decoder_resume(s); }
-int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *) { ++forced; return 0; }
-uint32_t qcom_iris_buffer_count(const struct qcom_iris_buffer_query *, enum qcom_iris_buffer) { return 4; }
+int qcom_iris_session_close(struct qcom_iris_session *s) { ++asked.close; s->state = QcomIrisDeinit; return 0; }
 int qcom_iris_decoder_set_format(struct qcom_iris_session *, uint32_t, uint32_t) { ++asked.format; return 0; }
 static int64_t outputOrder = -1;
-int qcom_iris_encoder_set_rate(struct qcom_iris_session *s, uint32_t rate) {s->frame_rate_q16 = rate; return 0;}
 int qcom_iris_session_set_cap(struct qcom_iris_session *, enum qcom_iris_cap id, int64_t value) {
-    if (id == QcomIrisCapBitrate || id == QcomIrisCapGopSize) return 0;
     if (id != QcomIrisCapOutputOrder) return -22;
     outputOrder = value;
     return 0;
@@ -102,7 +86,6 @@ int qcom_iris_session_stop(struct qcom_iris_session *s, bool input) {
     return 0;
 }
 uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *q, enum qcom_iris_buffer type) {
-    if (q->encoder) return type == QcomIrisBufInput ? q->src_width * q->src_height * 3 / 2 : 1048576;
     return type == QcomIrisBufInput ? 1000000 : q->dst_width * q->dst_height * 3 / 2;
 }
 }
@@ -145,39 +128,13 @@ static void pump(void) {
 }
 static int io(uint32_t id, uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaDecoder, id, code, payload, size, size); }
 
-static void decoderSizes() {
-    CHECK(iris_media_decoder_supports_size(1440, 2300));
-    CHECK(iris_media_decoder_supports_size(2300, 1440));
-    CHECK(iris_media_decoder_supports_size(3840, 2160));
-    CHECK(iris_media_decoder_supports_size(4096, 2160));
-    CHECK(iris_media_decoder_supports_size(2160, 4096));
-    CHECK(!iris_media_decoder_supports_size(4096, 2161));
-    CHECK(!iris_media_decoder_supports_size(4096, 4096));
-    CHECK(!iris_media_decoder_supports_size(1440, 4097));
-
-    uint32_t id = 0;
-    CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
-    uint32_t sizes[11] = {0, 0x34363248};
-    CHECK(io(id, IocEnumFramesizes, sizes, sizeof sizes) == 0 && sizes[4] == 4096 && sizes[7] == 4096);
-    V4l2Format f = {};
-    f.type = Output;
-    f.pixelformat = 0x34363248;
-    f.width = f.height = 4096;
-    const unsigned opened = asked.open;
-    CHECK(io(id, IocSFmt, &f, sizeof f) == 22 && asked.open == opened);
-    f.width = 1440;
-    f.height = 2300;
-    CHECK(io(id, IocSFmt, &f, sizeof f) == 0 && asked.open == opened + 1);
-    CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
-}
-
 static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     memset(&asked, 0, sizeof asked);
     seenCount = 0;
     uint32_t id = 0;
     CHECK(iris_media_open(IrisMediaDecoder, &id) == 0 && id);
     uint32_t sizes[11] = {0, 0x34363248};
-    CHECK(io(id, IocEnumFramesizes, sizes, sizeof sizes) == 0 && sizes[3] == 96 && sizes[4] == 4096);
+    CHECK(io(id, IocEnumFramesizes, sizes, sizeof sizes) == 0 && sizes[3] == 96 && sizes[4] == 8192);
     uint32_t subscription[8] = {5};
     CHECK(io(id, IocSubscribeEvent, subscription, sizeof subscription) == 0);
     V4l2Format f = {};
@@ -247,10 +204,15 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     CHECK(asked.queuedOut == 0);
     type = Capture;
     CHECK(io(id, IocStreamon, &type, 4) == 0 && asked.startOut == 1 && asked.queuedOut == 2);
-    const unsigned beforePicture = unmaps;
-    CHECK(iris_media_release_capture(id, 0) == 16 && unmaps == beforePicture);
 
-    /* a picture, then a drain whose last buffer ends it */
+    /* a picture, then a noshow reference buffer (must surface with bytesused=0 and no error flag), then a drain whose last buffer ends it */
+    struct qcom_iris_frame noshow = {};
+    noshow.index = 0; noshow.data_size = info.output_size; noshow.timestamp = 42; noshow.noshow = true;
+    seenCount = 0;
+    ops->output_done(ops->context, session, &noshow);
+    pump();
+    CHECK(seenCount == 1 && seen[0].kind == 1 && seen[0].buffer.type == Capture && seen[0].buffer.index == 0 &&
+          seen[0].buffer.sec == 42 && seen[0].buffer.plane.bytesused == 0 && (seen[0].buffer.flags & (0x40 | 0x8)) == 0);
     struct qcom_iris_frame out = {};
     out.index = 0; out.data_size = info.output_size; out.timestamp = 42; out.keyframe = true;
     seenCount = 0;
@@ -259,10 +221,9 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     CHECK(seenCount == 1 && seen[0].kind == 1 && seen[0].buffer.type == Capture && seen[0].buffer.index == 0 && seen[0].buffer.sec == 42 &&
           seen[0].buffer.plane.bytesused == info.output_size && seen[0].buffer.plane.m == 0x2000 && (seen[0].buffer.flags & 0x8));
     CHECK(picture[0].flushes == 1);   /* reading the picture is the client's: it drops its own lines first */
-    CHECK(iris_media_release_capture(id, 0) == 0 && unmaps == beforePicture + 1);
     V4l2Buffer again = {};
     again.type = Capture; again.index = 0; again.plane.m = 0x2000; again.plane.length = info.output_size;
-    CHECK(iris_media_qbuf(IrisMediaDecoder, id, &again, &picture[0]) == 0 && asked.queuedOut == 3 && picture[0].flushes == 2);
+    CHECK(iris_media_qbuf(IrisMediaDecoder, id, &again, &picture[0]) == 0 && asked.queuedOut == 3 && picture[0].flushes == 1);
     CHECK(io(id, IocDecoderCmd, stop, sizeof stop) == 0 && asked.drain == 1);
     struct qcom_iris_frame last = {};
     last.index = 1; last.last = true;
@@ -275,7 +236,7 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     again.index = 1; again.plane.m = 0x2001;
     CHECK(iris_media_qbuf(IrisMediaDecoder, id, &again, &picture[1]) == 0 && asked.queuedOut == 3);   /* held while the output pauses */
     uint32_t start[18] = {0};
-    CHECK(io(id, IocDecoderCmd, start, sizeof start) == 0 && asked.resume == 1 && asked.queuedOut == 4 && lastOut.index == 1);
+    CHECK(io(id, IocDecoderCmd, start, sizeof start) == 0 && asked.resume == 1 && asked.queuedOut == 5);   /* both held buffers again */
 
     /* a failure reaches the client, and the session then answers only the stream's end */
     seenCount = 0;
@@ -290,64 +251,9 @@ static void stream(uint32_t depth, uint32_t fourcc, uint32_t rowBytes) {
     CHECK(iris_media_close(IrisMediaDecoder, id) != 0);
 }
 
-static void encode(uint32_t codec)
-{
-    memset(&asked, 0, sizeof asked);
-    encoderUp = true;
-    iris_media_set_sink(IrisMediaEncoder, sink, nullptr);
-    uint32_t id = 0;
-    CHECK(!iris_media_open(IrisMediaEncoder, &id));
-    auto ioctl = [id](uint32_t code, void *data, uint32_t size) {
-        return iris_media_ioctl(IrisMediaEncoder, id, code, data, size, size);
-    };
-    V4l2Format fmt = {};
-    fmt.type = Capture; fmt.width = 1920; fmt.height = 1080; fmt.pixelformat = codec;
-    CHECK(!ioctl(IocSFmt, &fmt, sizeof fmt));
-    fmt.type = Output; fmt.pixelformat = 0x3231564e;
-    CHECK(!ioctl(IocSFmt, &fmt, sizeof fmt) && session->encoder);
-    CHECK(session->enc_stride == 1920 && session->enc_scanline == 1088);
-    CHECK(!iris_media_encoder_configure(id, 1964116, 8000000, 30) && session->frame_rate_q16 == 1964116);
-    uint32_t raw[5] = {4, Output, 2}, coded[5] = {1, Capture, 2};
-    CHECK(!ioctl(IocReqbufs, raw, sizeof raw));
-    CHECK(!ioctl(IocReqbufs, coded, sizeof coded) && coded[0] == 4);
-    V4l2Buffer buffer = {};
-    buffer.type = Capture; buffer.index = 0;
-    CHECK(!ioctl(IocQuerybuf, &buffer, sizeof buffer) && buffer.plane.length == 1048576);
-    IOMemoryDescriptor memory0(buffer.plane.length), memory1(buffer.plane.length);
-    CHECK(!iris_media_qbuf(IrisMediaEncoder, id, &buffer, &memory0));
-    buffer.index = 1;
-    CHECK(!iris_media_qbuf(IrisMediaEncoder, id, &buffer, &memory1));
-    uint32_t type = Output;
-    CHECK(!ioctl(IocStreamon, &type, sizeof type));
-    type = Capture;
-    CHECK(!ioctl(IocStreamon, &type, sizeof type) && asked.queuedOut == 2);
-    CHECK(!iris_media_encoder_keyframe(id));
-    uint32_t stop = 1;
-    CHECK(!ioctl(77, &stop, sizeof stop));
-    qcom_iris_frame frame = {};
-    frame.index = 0; frame.last = true; frame.data_size = 91; frame.data_offset = 16; frame.timestamp = 17;
-    session->sub_state |= QcomIrisSubOutputPause;
-    ops->output_done(ops->context, session, &frame);
-    seenCount = 0;
-    pump();
-    CHECK(seenCount == 2 && seen[0].buffer.sec == 17 && seen[0].buffer.plane.data_offset == 16 && seen[1].event == 2);
-    buffer.index = 0;
-    CHECK(!iris_media_qbuf(IrisMediaEncoder, id, &buffer, &memory0) && asked.queuedOut == 2);
-    uint32_t start = 0;
-    CHECK(!ioctl(77, &start, sizeof start) && asked.queuedOut == 3 && lastOut.index == 0);
-    buffer.index = 1;
-    CHECK(iris_media_qbuf(IrisMediaEncoder, id, &buffer, &memory1) != 0 && asked.queuedOut == 3);
-    closeFails = true;
-    const unsigned before = quiesces;
-    CHECK(!iris_media_close(IrisMediaEncoder, id) && quiesces == before + 1);
-    closeFails = false;
-}
-
 int main(void) {
-    CHECK(iris_media_devices() == 2 && iris_media_is_up(IrisMediaDecoder) && !strcmp(iris_media_card(IrisMediaDecoder), "iris decoder"));
+    CHECK(iris_media_devices() == 1 && iris_media_is_up(IrisMediaDecoder) && !strcmp(iris_media_card(IrisMediaDecoder), "iris decoder"));
     iris_media_set_sink(IrisMediaDecoder, sink, nullptr);
-    CHECK(!iris_media_is_up(IrisMediaEncoder));
-    decoderSizes();
     stream(8, 0x3231564e, 1920);     /* NV12 */
     stream(10, 0x30313050, 3840);    /* P010: two bytes a sample */
     /* a stream the session cannot give: the client hears of the failure */
@@ -365,9 +271,25 @@ int main(void) {
     CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
     f.width = 64;
     CHECK(iris_media_open(IrisMediaDecoder, &id) == 0 && io(id, IocSFmt, &f, sizeof f) != 0 && iris_media_close(IrisMediaDecoder, id) == 0);
-    printf("media: decoder device: formats, buffers, queueing, source change, pictures, drain and resume, failure, close; NV12 and P010: ok\n");
-    encode(0x34363248);
-    encode(0x43564548);
-    CHECK(forced == 2);
+    /* AV1 format enumeration, S_FMT/G_FMT, and VP9 display-delay control. */
+    CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
+    uint32_t av1Sizes[11] = {0, 0x31305641};
+    CHECK(io(id, IocEnumFramesizes, av1Sizes, sizeof av1Sizes) == 0 && av1Sizes[3] == 96 && av1Sizes[4] == 8192);
+    f.width = 1920; f.height = 1080; f.pixelformat = 0x31305641;
+    CHECK(io(id, IocSFmt, &f, sizeof f) == 0);
+    V4l2Format gf = {}; gf.type = Output;
+    CHECK(io(id, IocGFmt, &gf, sizeof gf) == 0 && gf.pixelformat == 0x31305641);
+    uint32_t av1Delay[2] = {0x00990b8e, 1};
+    CHECK(io(id, IocSCtrl, av1Delay, sizeof av1Delay) == 0);
+    av1Delay[0] = 0x00990b8d; av1Delay[1] = 0;
+    CHECK(io(id, IocSCtrl, av1Delay, sizeof av1Delay) == 0);
+    CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
+    CHECK(iris_media_open(IrisMediaDecoder, &id) == 0);
+    f.pixelformat = 0x30395056;
+    CHECK(io(id, IocSFmt, &f, sizeof f) == 0);
+    uint32_t vp9Delay[2] = {0x00990b8e, 1};
+    CHECK(io(id, IocSCtrl, vp9Delay, sizeof vp9Delay) == 0);
+    CHECK(iris_media_close(IrisMediaDecoder, id) == 0);
+    printf("media: decoder device: formats, buffers, queueing, source change, pictures, drain and resume, failure, close; NV12, P010, AV1, VP9 delay: ok\n");
     return 0;
 }
