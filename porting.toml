@@ -233,17 +233,19 @@ evidence = [
 
 [[area]]
 id = "network"
-status = "not-applicable"
-components = []
-paths = ["board.toml"]
-inputs = ["The board has no network driver in this port."]
-configuration = ["No network component is selected; the kernel runs with IF_HEADLESS."]
-procedure = ["Nothing to run."]
-findings = ["The port boots and tests over serial and the local display only."]
-completion = ["Out of scope: no network bring-up is planned for the first boot target."]
-limits = ["Wi-Fi and Bluetooth are not in scope; the catalog lists Ath12kWifi for boards that need it."]
-next_action = ["Revisit if userland networking becomes a goal."]
-evidence = []
+status = "device-verified"
+components = ["Ath12kWifi"]
+paths = ["board.toml", "feeds.toml"]
+inputs = ["WCN6750 Wi-Fi 6E firmware extracted from Xiaomi Pad 7 stock image (amss.bin, m3.bin, board-2.bin)."]
+configuration = ["Ath12kWifi component enabled in feeds.toml and board.toml for macOS 27.3 WCN6750 SNOC Wi-Fi."]
+procedure = ["Boot macOS 27.3 16K image on Xiaomi Pad 7 (uke) and associate with a WPA2/WPA3 AP via NativeWifi / wpa_supplicant."]
+findings = ["WCN6750 SNOC Wi-Fi associates and passes IPv4/SSH traffic on Xiaomi Pad 7 (uke)."]
+completion = ["Device-verified Wi-Fi bring-up on Xiaomi Pad 7 (uke)."]
+limits = ["Cold-boot firmware timing can occasionally require toggling Wi-Fi off/on once after first boot."]
+next_action = ["Harden early-boot WCN6750 firmware readiness check."]
+evidence = [
+  { kind = "device", reference = "README.md", result = "WCN6750 Wi-Fi 6E connects and passes SSH/ICMP traffic on Xiaomi Pad 7 (uke) running macOS 27.3 native 16K", command = "ifconfig en0 && ping -c 3 <gateway>", revision = "2863764854222f2e65e497041d5723b2fa4144a0" },
+]
 
 [[area]]
 id = "audio"
